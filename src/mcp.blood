@@ -69,7 +69,8 @@ priv fn answer_all(input: std.sync.Channel<Vec<u8>>, most_wait: u64) -> (u8, boo
         // The app closed its end, which is how some of them leave.
         std.sys.IoError { .. } => (0u8, false),
     }
-    stop_waiting(mut memory)
+    memory.wait = .None
+    if !memory.name.is_empty() { Board.leave(memory.name) }
     out
 }
 

@@ -85,7 +85,7 @@ pub fn connect(root: str, tool: str, program: str) -> str needs { std.sys.Fs, st
 }
 
 /// Removes what `connect` added. Returns what to tell the person.
-pub fn disconnect(root: str, tool: str) -> str needs { std.sys.Fs, std.sys.Env } fails { veinboard.AiError } {
+pub fn disconnect(root: str, tool: str) -> str needs { std.sys.Fs } fails { veinboard.AiError } {
     let name = label(tool) ?? fail veinboard.AiError { message: "VeinBoard knows Claude Code and Codex. Remove it from another AI app in that app’s settings." }
     let base = base_of(root)
     let (settings, skills) = if tool == "codex" { ("$base/.codex/config.toml", "$base/.agents/skills/veinboard") } else { ("$base/.mcp.json", "$base/.claude/skills/veinboard") }

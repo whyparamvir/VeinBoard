@@ -56,7 +56,34 @@ priv fn found(file: str) -> Option<Place> needs { std.sys.Fs } {
 
 priv fn read(file: str) -> Option<Place> needs { std.sys.Fs } {
     let text = std.sys.Fs.read_text(file) ?? { return .None }
-    (try std.json.decode<Place>(text)).ok()
+    let .Some(place) = (try std.json.decode<Place>(text)).ok() else { return .None }
+    if !valid_address(place.address) { return .None }
+    .Some(place)
+}
+
+/// Only a local VeinBoard address with a port and an ASCII token may be opened in a browser.
+priv fn valid_address(address: str) -> bool {
+    let rest = if address.starts_with("http://127.0.0.1:") {
+        address[17..].clone()
+    } else if address.starts_with("http://localhost:") {
+        address[17..].clone()
+    } else {
+        return false
+    }
+    let slash = rest.find("/#") catch { NotFound {} => return false }
+    if slash == 0 || slash > 5 { return false }
+    let port_str = rest[..slash]
+    for i in 0..port_str.len() {
+        if !std.text.is_ascii_digit(port_str.byte(i)) { return false }
+    }
+    let port = std.num.parse_u64(port_str) catch { std.Malformed { .. } | std.Overflow {} => return false }
+    if port == 0 || port > 65535 { return false }
+    let token = rest[slash + 2..]
+    if token.is_empty() { return false }
+    for i in 0..token.len() {
+        if !std.text.is_ascii_alnum(token.byte(i)) { return false }
+    }
+    true
 }
 
 /// Notes that a page shows the board of `root` right now, or with 0, that it was closed.
@@ -84,6 +111,7 @@ pub fn show(root: str, program: str) -> Option<str> needs { std.sys.Fs, std.sys.
 
 /// Opens the browser. A failure isn't worth a message, because the address is shown as well.
 pub fn browse(address: str) needs { std.sys.Process, std.sys.Env } {
+    if !valid_address(address) { return }
     // For tests, which look at the board in their own way.
     if std.sys.Env.var_non_empty("VEINBOARD_NO_BROWSER") is .Some(_) { return }
     let argv: Vec<str> = match std.os.target() {
@@ -125,5 +153,40 @@ test "a board is found while it is open, and not after" {
         std.sys.Fs.Lock.release(move lock)
         assert early is .None && wrote is .Ok(_) && found(file) is .None
         assert there is .Some(place) && place.address == "http://127.0.0.1:1/#x"
+    }
+}
+
+test "only local VeinBoard addresses are accepted" {
+    assert valid_address("http://127.0.0.1:7373/#abcdef0123456789")
+    assert valid_address("http://localhost:8080/#abc123")
+    assert valid_address("http://127.0.0.1:1/#x")
+    for bad in [
+        "",
+        "https://127.0.0.1:7373/#abc",
+        "file:///C:/Windows/System32/calc.exe",
+        "javascript:alert(1)",
+        "http://evil.example:7373/#abc",
+        "http://127.0.0.1:0/#abc",
+        "http://127.0.0.1:70000/#abc",
+        "http://127.0.0.1:abc/#abc",
+        "http://127.0.0.1:7373/",
+        "http://127.0.0.1:7373/#",
+        "http://127.0.0.1:7373/#abc def",
+        "http://127.0.0.1:7373/#abc\"def",
+        "http://127.0.0.1:7373/#abc\ndef",
+        "http://127.0.0.1:7373/path#abc",
+    ] {
+        assert !valid_address(bad)
+    }
+}
+
+test "a tampered open record is ignored" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/open")?
+        let file = "/open/x.json"
+        std.sys.write_text(file, std.json.encode(Place { root: "/p", address: "file:///C:/calc.exe", page_ms: 0 }))?
+        assert read(file) is .None
+        std.sys.write_text(file, std.json.encode(Place { root: "/p", address: "http://127.0.0.1:7373/#abc123", page_ms: 0 }))?
+        assert read(file) is .Some(p) && p.address == "http://127.0.0.1:7373/#abc123"
     }
 }

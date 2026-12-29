@@ -10,11 +10,11 @@
     const a = el('a', '', bit); a.href = bit; a.target = '_blank'; a.rel = 'noreferrer'; return a;
   });
   const para = (cls, text) => { const e = el('p', cls); e.append(...rich(text)); return e; };
-  let ai = null, rows = [], current = null, running = null, opener = null, scrolled = 0, visit = 0;
+  let ai = null, rows = [], current = null, running = null, opener = null, scrolled = 0, visit = 0, testRun = 0;
 
   // ---- opening and closing ----
   // The screen is an entry in the browser's history, so the Back button closes it.
-  if (history.state?.ai) history.replaceState({ ...history.state, ai: false }, '');
+  if (history.state?.ai) { const { ai: _, ...rest } = history.state; history.replaceState(rest, ''); }
   bb.on('open-ai', () => {
     if (!screen.hidden) return;
     history.pushState({ ...history.state, ai: true }, '');
@@ -28,7 +28,7 @@
     load();
   }
   function shut() {
-    visit++; running?.(); running = null; screen.hidden = true; screen.replaceChildren(); board.hidden = false; scrollTo(0, scrolled);
+    visit++; testRun++; running?.(); running = null; screen.hidden = true; screen.replaceChildren(); board.hidden = false; scrollTo(0, scrolled);
     (opener?.isConnected && opener !== document.body ? opener : document.querySelector('#ai-button'))?.focus({ preventScroll: true });
   }
   async function load() {
@@ -45,7 +45,7 @@
   }
 
   // ---- the list ----
-  const isLocalHost = host => /^(localhost|.*\.localhost|127(\.\d+){3}|\[::1\])$/i.test(host);
+  const isLocalHost = host => /^(localhost|127\.0\.0\.1|\[::1\])$/i.test(host);
   const hostOf = address => { try { return new URL(address).hostname; } catch { return ''; } };
   const same = p => ai.settings.preset === p.settings.preset && (ai.settings.kind === p.settings.kind || (p.settings.preset === 'custom' && ai.presets.filter(x => x.settings.preset === 'custom').length === 1));
   const GROUPS = [
@@ -96,6 +96,8 @@
     }
   }
   function toggle(row) {
+    testRun++;
+    if (running) { running(); running = null; }
     const opening = row.setup.hidden;
     for (const r of rows) {
       const on = r === row && opening;
@@ -138,6 +140,8 @@
     const p = row.p, custom = p.settings.preset === 'custom', now = same(p) && !!ai.settings.kind, start = now ? { ...p.settings, ...ai.settings } : p.settings;
     const f = el('form'), api = el('div'), cli = el('div'), warn = el('p', 'quiet small'); f.noValidate = true; warn.setAttribute('role', 'status');
     let kind = start.kind === 'api' ? 'api' : 'cli', model, address, command, needsKey;
+    const cleanUrl = () => address ? address.value.trim().replace(/\/+$/, '').replace(/\/chat\/completions$/i, '') : start.base_url;
+    const keyForPreset = () => ai.key_set && same(p) && ai.settings.key_env === (start.key_env || KEY_NAME);
     f.append(nextStep(row));
 
     if (custom) {
@@ -170,7 +174,7 @@
         const name = start.key_env || KEY_NAME, holder = el('div'); api.append(holder);
         row.key = field(holder, 'API key', '', '', 'password'); row.key.holder = holder;
         row.key.note.append('Kept only until VeinBoard closes. To keep it for good, store it in an environment variable named ', el('code', '', name), ' and start VeinBoard again.');
-        row.key.known = () => ai.key_set && same(p) && ai.settings.key_env === name;
+        row.key.known = () => keyForPreset() && sameHome({ ...start, kind, style: custom ? start.style || 'openai' : start.style, base_url: cleanUrl() });
         row.key.onDisk = !custom && p.found;
         row.key.name = 'ai-key';
       }
@@ -203,10 +207,12 @@
         if (!args) return wrong(command, 'A quotation mark in the command has no partner.');
         if (!args.length) return wrong(command, 'Type the command to run.');
         if (holdsKey(command.value) || /--?(api[-_]?key|secret|auth[-_]?token)[=\s]+\S/i.test(command.value)) return wrong(command, `This command seems to hold a key, and it would be saved on this computer. Store the key in an environment variable instead.`);
+        if (!custom && model && holdsKey(model.value)) return wrong(model, 'That looks like a key, and it would be saved on this computer. Put the model’s name here instead.');
         Object.assign(settings, { command: args, style: '', base_url: '', key_env: custom ? '' : start.key_env, model: custom ? '' : model ? model.value.trim() : start.model });
         if (custom) settings.label = args[0].split(/[\\/]/).pop().replace(/\.(exe|cmd|bat|ps1)$/i, '') || p.settings.label;
       } else {
-        let url = address ? address.value.trim().replace(/\/+$/, '').replace(/\/chat\/completions$/i, '') : start.base_url, parsed;
+        const url = cleanUrl();
+        let parsed;
         try { parsed = new URL(url); } catch { /* checked next */ }
         if (!parsed || !/^https?:$/.test(parsed.protocol)) return wrong(address || model, 'Type the whole address, starting with http:// or https://');
         if (parsed.username || parsed.password || /key|token|secret/i.test(parsed.search) || holdsKey(url)) return wrong(address, 'Put the key in the key box below, not in the address.');
@@ -217,8 +223,8 @@
         if (custom) Object.assign(settings, { style: start.style || 'openai', label: `${settings.model} ${isLocalHost(parsed.hostname) ? 'on this computer' : `at ${parsed.host}`}` });
       }
       const key = row.key && kind === 'api' && settings.key_env ? row.key.value.trim() : '';
-      if (settings.key_env && !key && !custom && !row.key.onDisk && !(row.key.known() && sameHome(settings))) {
-        return wrong(row.key, row.key.known() ? 'Type the key for this address. The one you typed before was for another.' : `Type your key, or store it in ${settings.key_env} and start VeinBoard again.`);
+      if (settings.key_env && !key && !custom && !row.key.onDisk && !row.key.known()) {
+        return wrong(row.key, keyForPreset() ? 'Type the key for this address. The one you typed before was for another.' : `Type your key, or store it in ${settings.key_env} and start VeinBoard again.`);
       }
       saveAndTest(run, settings, key);
     }
@@ -231,27 +237,30 @@
   const unchanged = s => ['kind', 'preset', 'command', 'style', 'base_url', 'model', 'key_env'].every(k => JSON.stringify(s[k]) === JSON.stringify(ai.settings[k]));
   const post = async (settings, key) => { ai = await bb.post('/api/ai', { settings, key }); tags(); bb.emit('ai', ai); };
   async function saveAndTest(run, settings, key) {
-    const { go, stopButton, result, row } = run, mine = visit, gone = () => mine !== visit;
-    const say = (text, cls, ...more) => { if (result.said !== text) result.replaceChildren(para(cls, text), ...more); result.said = text; };
+    const { go, stopButton, result, row } = run, mine = visit, myRun = ++testRun, gone = () => mine !== visit || myRun !== testRun;
+    const say = (text, cls, ...more) => { if (result.said !== text) result.replaceChildren(el('p', cls, text), ...more); result.said = text; };
     const free = () => { if (stopButton.contains(document.activeElement)) go.focus(); run.busy = false; run.stop = null; stopButton.hidden = true; go.removeAttribute('aria-disabled'); };
     const keep = !key && ai.key_set && unchanged(settings);
     run.busy = true; go.setAttribute('aria-disabled', 'true'); say(keep ? 'Testing…' : 'Saving…');
+    running = () => { free(); result.replaceChildren(); result.said = ''; };
     try { if (!keep) await post(settings, key); }
-    catch (e) { free(); return say(`Not saved. ${e.message}`, 'bad'); }
-    if (row.key) { row.key.value = ''; run.paint(); }
+    catch (e) { if (gone()) return; running = null; free(); return say(`Not saved. ${e.message}`, 'bad'); }
     if (gone()) return;
+    if (row.key) { row.key.value = ''; run.paint(); }
 
     let job, stopped = false, misses = 0;
     try {
       say(`${keep ? '' : 'Saved. '}Testing it now, which can take a minute.`);
       job = await bb.post('/api/ai/test', {});
+      if (gone()) { bb.post('/api/stop', { part: 'ai-test' }).catch(() => {}); return; }
       run.stop = async () => {
         if (stopped) return; stopped = true; say('Stopping…');
         try { await bb.post('/api/stop', { part: 'ai-test' }); } catch (e) { stopped = false; say(`Couldn’t stop it. ${e.message}`, 'bad'); }
       };
-      running = () => { bb.post('/api/stop', { part: 'ai-test' }).catch(() => {}); };
+      running = () => { free(); result.replaceChildren(); result.said = ''; bb.post('/api/stop', { part: 'ai-test' }).catch(() => {}); };
       stopButton.hidden = false;
       while (job?.state === 'working' && !stopped) {
+        if (gone()) return;
         say(`${job.message.replace(/[.…]+$/, '')}… This can take a minute.`);
         await new Promise(done => setTimeout(done, 1000));
         if (gone()) return;

@@ -410,6 +410,17 @@ test "check words: a name only a fact spells out is still a name" {
     assert only(chart(c, p), "code", "uses NotFound")
 }
 
+test "check words: shown strings do not mask shorthand or fact ids by substring" {
+    let p = totals_part()
+    p.funcs[0].source.push("    let n = text.len()")
+    p.funcs[0].source.push("    let msg = \"check length and string #ff1122\"")
+    let v = vocabulary(p)
+    assert code_in("Checks the len of the text", v) == ["len"]
+    assert code_in("Takes a str input", v) == ["str"]
+    assert code_in("See f1 for the failure", v) == ["f1"]
+    assert code_in("Shows length and string", v).is_empty()
+}
+
 test "check words: the worst problems come first" {
     let issues = whole_after { c =>
         c.steps[0].detail = "Uses read_text"
@@ -529,7 +540,7 @@ test "check fine: a step may hand many facts to the function it opens" {
 }
 
 test "check fine: quotes, letters and comments in the code don't confuse it" {
-    let v = Vocabulary { names: Set.new(), errors: Set.new(), funcs: Set.new(), facts: Set.new(), shown: "", endless: false, loops: false }
+    let v = Vocabulary { names: Set.new(), errors: Set.new(), funcs: Set.new(), facts: Set.new(), shown: "", shown_words: Set.new(), endless: false, loops: false }
     let code = r##"let a_b = '"' // it's skip_me "
 let c = "one \"two_x\" ${f(g_h)} $i_j $$k_l"
 let d = r#"raw_m "n""# + '\'' + "tail_o"

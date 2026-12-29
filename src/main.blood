@@ -34,7 +34,12 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Proce
         let a = args[i].clone()
         if a == "--no-open" { quiet = true } else if a == "--background" { behind = true } else if a == "--wait" {
             // How many seconds the AI app lets one call take. `connect` fills this in.
-            most_wait = (std.num.parse_u64(if i + 1 < args.len() { args[i + 1].clone() } else { "" }) ?? 0) * 1000
+            let raw = if i + 1 < args.len() { args[i + 1].clone() } else { "" }
+            let .Some(ms) = parse_wait_ms(raw) else {
+                say("Give the wait time in seconds, such as --wait 1500.")
+                return 2
+            }
+            most_wait = ms
             continue(i + 2)
         } else if a == "--port" {
             let n = std.num.parse_u64(if i + 1 < args.len() { args[i + 1].clone() } else { "" }) ?? 0
@@ -57,7 +62,11 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Proce
         return veinboard.mcp.serve(std.path.resolve(given) ?? given, own_file(), most_wait)
     }
     if verb == "connect" || verb == "disconnect" { return link(verb == "connect", words) }
-    if verb == "explain" && words.len() >= 2 {
+    if verb == "explain" {
+        if words.len() < 2 {
+            say("Give the folder to explain: veinboard explain <folder> [part]")
+            return 2
+        }
         let .Some(root) = folder(words[1]) else { return 2 }
         let part = if words.len() > 2 { words[2].clone() } else { "whole" }
         let code = veinboard.worker.explain(root, part)
@@ -122,6 +131,7 @@ priv fn board(root: str, wanted: u16, quiet: bool, behind: bool) -> u8 needs { s
     }
     let started = veinboard.worker.now_ms()
     let looked = started
+    let last_active = started
     let mine = veinboard.open.claim(root)
     defer let_go(move mine)
     let claimed = mine is .Some(_)
@@ -131,7 +141,7 @@ priv fn board(root: str, wanted: u16, quiet: bool, behind: bool) -> u8 needs { s
         let address = "http://127.0.0.1:$port/#$token"
         let opened = false
         let served = try {
-            provide { veinboard.server.Board(veinboard.server.Setup { root: root.clone(), token: token.clone(), port, program: program.clone() }) } {
+            provide { veinboard.server.Board(veinboard.server.Setup { root: root.clone(), token: token.clone(), port, program: program.clone(), claimed }) } {
                 http.serve_with(port, http.ServeOptions { tick_ms: .Some(500) }) { _ms =>
                     if !opened {
                         opened = true
@@ -142,7 +152,9 @@ priv fn board(root: str, wanted: u16, quiet: bool, behind: bool) -> u8 needs { s
                     }
                     if behind && veinboard.worker.now_ms() > looked + 60_000 {
                         looked = veinboard.worker.now_ms()
-                        if unused(root, started, looked) { return http.TickAction.Stop }
+                        let active = is_active(root, looked)
+                        if active { last_active = looked }
+                        if should_stop(active, last_active, looked) { return http.TickAction.Stop }
                     }
                     http.TickAction.Continue
                 }?
@@ -159,12 +171,59 @@ priv fn let_go(move lock: Option<std.sys.Fs.Lock>) needs { std.sys.Fs } {
     match move lock { .Some(l) => std.sys.Fs.Lock.release(move l), .None => () }
 }
 
+/// The longest wait time `--wait` accepts, in seconds (one day).
+const MAX_WAIT_S: u64 = 86_400
+
+/// Parses `--wait` seconds into milliseconds, clamped to one day. Returns `.None` when non-numeric.
+priv fn parse_wait_ms(raw: str) -> Option<u64> {
+    if raw.is_empty() { return .None }
+    let secs = std.num.parse_u64(raw) catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow {} => MAX_WAIT_S,
+    }
+    .Some(std.num.min(secs, MAX_WAIT_S) * 1000)
+}
+
 /// How long a board that an agent started stays without anyone using it.
 const UNUSED_MS: u64 = 7_200_000
+/// How long after its last sign of life a page counts as open.
+const PAGE_OPEN_MS: u64 = 90_000
 
-/// Whether no page has shown the board and no agent has waited for it for a long time.
-priv fn unused(root: str, started: u64, now: u64) -> bool needs { std.sys.Fs, std.sys.Env } {
-    let seen = if veinboard.open.running(root) is .Some(place) { place.page_ms } else { 0 }
-    let waiting = if veinboard.store.load_agent(root, now) is .Some(a) { a.waiting } else { false }
-    !waiting && now > std.num.max(seen, started) + UNUSED_MS
+/// Whether a page is currently open or an agent is currently connected/waiting.
+priv fn is_active(root: str, now: u64) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if veinboard.open.running(root) is .Some(place) && place.page_ms > 0 && now <= place.page_ms + PAGE_OPEN_MS {
+        return true
+    }
+    if veinboard.store.load_agent(root, now) is .Some(a) {
+        a.waiting || veinboard.store.is_here(a, now)
+    } else {
+        false
+    }
+}
+
+/// Whether a background board has been idle long enough to stop.
+priv fn should_stop(active: bool, last_active: u64, now: u64) -> bool {
+    !active && now > last_active + UNUSED_MS
+}
+
+test "wait seconds are clamped and non-numeric values are refused" {
+    assert parse_wait_ms("0") == .Some(0)
+    assert parse_wait_ms("1500") == .Some(1_500_000)
+    assert parse_wait_ms("86400") == .Some(86_400_000)
+    assert parse_wait_ms("100000") == .Some(86_400_000)
+    assert parse_wait_ms("999999999999999999999999") == .Some(86_400_000)
+    assert parse_wait_ms("") is .None
+    assert parse_wait_ms("abc") is .None
+    assert parse_wait_ms("-5") is .None
+}
+
+test "a background board stops only after being idle past the limit" {
+    let t0: u64 = 1_000_000
+    assert !should_stop(true, t0, t0 + UNUSED_MS + 60_000)
+    assert !should_stop(false, t0, t0 + UNUSED_MS)
+    assert should_stop(false, t0, t0 + UNUSED_MS + 1)
+    // After activity refreshes last_active, the idle window starts over.
+    let refreshed = t0 + UNUSED_MS
+    assert !should_stop(false, refreshed, refreshed + 60_000)
+    assert should_stop(false, refreshed, refreshed + UNUSED_MS + 1)
 }

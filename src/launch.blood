@@ -8,10 +8,7 @@ pub fn start(argv: Vec<str>, extra: Vec<str>) -> u64 needs { std.sys.Process, st
     let cmd = std.sys.argv_command(argv)
     cmd.stderr = std.sys.Stream.Null
     if extra.len() > 0 {
-        let all: Vec<str> = []
-        for kv in std.sys.Env.vars() { all.push("${kv.0}=${kv.1}") }
-        for e in extra { all.push(e.clone()) }
-        cmd.env = .Some(all)
+        cmd.env = .Some(child_env(std.sys.Env.vars(), extra, [], std.os.target() is .Windows))
     }
     let how = std.sys.SpawnOptions { stdin: std.sys.StdinMode.Null, stdout: std.sys.Stream.Null, stderr: std.sys.Stream.Null, own_group: true, reset_sigpipe: true, detached: true }
     let child = std.sys.spawn_io(cmd, how)?
@@ -29,7 +26,7 @@ pub fn start(argv: Vec<str>, extra: Vec<str>) -> u64 needs { std.sys.Process, st
 
 /// Stops a program started with `start`, and everything it started. `program` is the file it was
 /// started from: a saved process id may since have gone to someone else's program.
-pub fn stop(pid: u64, program: str) needs { std.sys.Process, std.sys.Env } {
+pub fn stop(pid: u64, program: str) needs { std.sys.Process } {
     if pid == 0 { return }
     if std.os.target() is .Windows {
         let _ = quiet(["taskkill", "/FI", "PID eq $pid", "/FI", "IMAGENAME eq ${leaf(program)}", "/T", "/F"])
@@ -40,7 +37,7 @@ pub fn stop(pid: u64, program: str) needs { std.sys.Process, std.sys.Env } {
 
 /// Whether a program started from `program` still runs as `pid`. When there is no way to tell, it
 /// counts as running. Takes up to half a second on Windows.
-pub fn alive(pid: u64, program: str) -> bool needs { std.sys.Process, std.sys.Env } {
+pub fn alive(pid: u64, program: str) -> bool needs { std.sys.Process } {
     if std.os.target() is .Windows {
         let .Some(out) = quiet(["tasklist", "/FI", "PID eq $pid", "/FI", "IMAGENAME eq ${leaf(program)}", "/NH", "/FO", "CSV"]) else { return true }
         return out.contains("\"$pid\"")

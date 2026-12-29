@@ -16,7 +16,7 @@ const bbMock = (() => {
   function chart(part) {
     const saved = charts[part] && { part, fingerprint: 'x', by: 'Claude Code', chart: charts[part], issues: [] };
     let j = null; if (slow[part]) { const left = slow[part] - Date.now(); j = left > 0 ? job(part, 'working', 'Asking Claude Code') : job(part, part === 'ai-test' ? 'done' : 'failed', part === 'ai-test' ? 'Claude Code answered.' : 'Claude Code needs you to sign in again. Run “claude”, then “/login”.'); }
-    return { part, state: saved ? 'fresh' : 'none', saved: saved || null, job: j, marks: marks.filter(m => m.part === part), feedback: feedback.filter(f => f.part === part) };
+    return { part, state: saved ? 'fresh' : 'none', note: '', saved: saved || null, job: j, marks: marks.filter(m => m.part === part), feedback: feedback.filter(f => f.part === part) };
   }
   let mood = new URLSearchParams(location.search).get('agent') || 'none', had = null, stamp = 1; // ?mock&agent=waiting
   const tools = [{ id: 'claude', label: 'Claude Code', found: true, connected: false, say: '/veinboard' }, { id: 'codex', label: 'Codex', found: false, connected: false, say: '$veinboard' }];
@@ -32,10 +32,10 @@ const bbMock = (() => {
       case '/api/stop': delete slow[part]; return job(part, 'failed', 'Stopped.');
       case '/api/mark': for (const id of b.steps) { const i = marks.findIndex(m => m.part === part && m.step === id); if (i >= 0) marks.splice(i, 1); if (b.verdict) marks.push({ part, step: id, title: titleOf(part, id), verdict: b.verdict }); } return chart(part);
       case '/api/feedback': feedback.push({ id: 'n' + nextId++, part, steps: b.steps, titles: b.steps.map(s => titleOf(part, s)), text: b.text }); return chart(part);
-      case '/api/feedback/remove': feedback.splice(feedback.findIndex(f => f.id === b.id), 1); return chart(part);
+      case '/api/feedback/remove': { const i = feedback.findIndex(f => f.id === b.id); if (i >= 0) feedback.splice(i, 1); return chart(part); }
       case '/api/feedback/reply': { const f = feedback.find(f => f.id === b.id); f.state = ''; (f.talk ||= []).push({ by: '', text: b.text }); return chart(part); }
       case '/api/agent': return agent();
-      case '/api/connect': tools.find(t => t.id === b.tool).connected = true; return { text: 'Claude Code can now use VeinBoard in this folder.\n  Next: type /veinboard.' };
+      case '/api/connect': { const t = tools.find(t => t.id === b.tool); if (t) t.connected = true; return { text: `${t?.label || b.tool} can now use VeinBoard in this folder.\n  Next: type ${t?.say || '/veinboard'}.` }; }
       case '/api/send': had = feedback.filter(f => !f.state).map(f => f.id); mood = 'working'; setTimeout(() => { for (const f of feedback) if (!f.state) { f.state = f.text.includes('?') ? 'question' : 'done'; (f.talk ||= []).push({ by: 'Claude Code', text: f.state === 'done' ? 'It now says which line was wrong and carries on.' : 'Do you mean every line, or only the first?' }); } mood = 'waiting'; stamp++; }, 5000); return agent();
       case '/api/findings': return { text: feedback.map(f => `- ${f.titles.join(', ')}: ${f.text}`).join('\n') || 'No feedback yet.' };
       case '/api/ai': if (method === 'POST') { key_set = !!b.key || (key_set && ['kind', 'preset', 'style', 'base_url'].every(k => b.settings[k] === settings[k])); settings = b.settings; } return { settings, presets, key_set };

@@ -277,6 +277,47 @@ test "a linked folder is reported and never followed" {
     }
 }
 
+test "path containment rejects sibling prefixes, traversal and case mismatch where required" {
+    assert is_inside("/p", "/p/src/a.blood", false)
+    assert is_inside("/p/", "/p/src/a.blood", false)
+    assert is_inside("/", "/a.blood", false)
+    assert !is_inside("/p", "/p", false)
+    assert !is_inside("/p", "/p2/a.blood", false)
+    assert !is_inside("/p", "/outside/a.blood", false)
+    assert !is_inside("/p", "/p/../outside/a.blood", false)
+    assert !is_inside("/p", "/P/a.blood", false)
+    assert is_inside("C:\\proj", "C:\\proj\\src\\a.blood", true)
+    assert is_inside("\\\\?\\C:\\proj", "c:\\proj\\a.blood", true)
+    assert !is_inside("C:\\proj", "C:\\proj2\\a.blood", true)
+    assert !is_inside("C:\\proj", "D:\\proj\\a.blood", true)
+}
+
+test "linked blood files inside the project are read, links outside or to folders are skipped" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p/src")?
+        std.sys.Fs.make_dir_all("/outside")?
+        std.sys.Fs.make_dir_all("/p2")?
+        std.sys.write_text("/p/src/a.blood", "fn a() {}")?
+        std.sys.write_text("/outside/secret.blood", "fn secret() {}")?
+        std.sys.write_text("/p2/sibling.blood", "fn sibling() {}")?
+        std.sys.Fs.symlink("/p/src/a.blood", "/p/src/inside.blood")?
+        std.sys.Fs.symlink("/outside/secret.blood", "/p/src/escape.blood")?
+        std.sys.Fs.symlink("/p2/sibling.blood", "/p/src/sibling.blood")?
+        std.sys.Fs.symlink("/p/missing.blood", "/p/src/broken.blood")?
+        std.sys.Fs.symlink("/p", "/p/src/dir.blood")?
+        let p = project("/p")?
+        assert p.files == ["src/a.blood", "src/inside.blood"]
+        assert places(p) == "a 1-1\na#2 1-1"
+        let by_file: Map<str, str> = Map.new()
+        for prob in p.problems { by_file.insert(prob.file.clone(), prob.message.clone()) }
+        assert by_file.len() == 4
+        assert (by_file.lookup("src/escape.blood") ?? "").contains("outside the project")
+        assert (by_file.lookup("src/sibling.blood") ?? "").contains("outside the project")
+        assert (by_file.lookup("src/broken.blood") ?? "").contains("doesn't exist")
+        assert (by_file.lookup("src/dir.blood") ?? "").contains("another folder")
+    }
+}
+
 test "without a usable entry a run starts in the only main" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/p")?

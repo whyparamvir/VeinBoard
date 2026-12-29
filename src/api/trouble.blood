@@ -61,7 +61,8 @@ priv fn trouble(s: Server, status: u64, body: str) -> veinboard.AiError {
         return too_long(s)
     }
     if (status == 400 || status == 404) && (all.contains("model_not_found") || (all.contains("model") && has_any(all, ["not found", "not_found", "not exist", "not a valid model", "invalid model", "unknown model", "no such model"]))) {
-        return veinboard.AiError { message: "$name doesn't have the model “${s.model}”, or your key can't use it. Choose another model in the AI settings." }
+        let model = without_keys(s.model, s.key)
+        return veinboard.AiError { message: "$name doesn't have the model “$model”, or your key can't use it. Choose another model in the AI settings." }
     }
     if status == 404 || (status >= 300 && status < 400) {
         return veinboard.AiError { message: "$name didn't answer at this web address. Correct it in the AI settings, then try again." }
@@ -83,7 +84,7 @@ priv fn curl_trouble(s: Server, code: u64, err: str, seconds: u64) -> veinboard.
         6 | 7 | 28 => if s.address.local { "$name isn't running. Start it, then try again." } else { "Can't reach $name. Check your internet connection, then try again." }
         35 | 51 | 53 | 54 | 58 | 59 | 60 | 66 | 77 | 80 | 82 | 83 | 90 | 91 => "Can't make a protected connection to $name. Check the web address, and this computer's date and time. On a work network, ask who runs it."
         52 | 55 | 56 | 18 => "$name closed the connection before it finished answering. Try again."
-        _ => "Couldn't ask $name because the connection failed (curl error $code). Try again."
+        _ => "Couldn't ask $name because the connection failed. Check your internet connection, then try again."
     }
     veinboard.AiError { message }
 }
@@ -156,9 +157,10 @@ priv fn is_key_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '-' || b
 
 priv fn looks_like_key(word: str) -> bool {
     let low = std.text.ascii_lower_str(word)
-    for start in ["sk-", "sk_", "pk-", "rk-", "gsk_", "xai-", "aiza", "hf_", "eyj"] {
-        if low.len() > 7 && low.starts_with(start) { return true }
+    for start in ["sk-", "sk_", "pk-", "rk-", "rk_", "gsk_", "xai-", "aiza", "hf_", "eyj", "ghp_", "gho_", "ghu_", "github_pat_", "akia"] {
+        if low.len() >= 7 && low.starts_with(start) { return true }
     }
+    if is_uuid(low) { return true }
     // A long unbroken run of letters and digits. Model names have breaks in them.
     let run: u64 = 0
     let digit = false
@@ -176,4 +178,17 @@ priv fn looks_like_key(word: str) -> bool {
         if run >= 20 && digit && letter { return true }
     }
     false
+}
+
+priv fn is_uuid(s: str) -> bool {
+    if s.len() != 36 { return false }
+    for i in 0..36 {
+        let b = s.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if b != '-' { return false }
+        } else if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) {
+            return false
+        }
+    }
+    true
 }

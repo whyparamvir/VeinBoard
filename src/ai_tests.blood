@@ -83,7 +83,12 @@ test "a chosen model is passed to the tools that take one" {
     assert arguments(s) == s.command
     s.model = "some-model"
     let argv = arguments(s)
-    assert argv.len() == s.command.len() + 2 && argv[argv.len() - 1] == "some-model"
+    assert argv.len() == s.command.len() + 2
+    assert argv[argv.len() - 3] == "--model" && argv[argv.len() - 2] == "some-model" && argv[argv.len() - 1] == "-"
+    let claude = preset("claude")?.settings
+    claude.model = "claude-opus-5-6"
+    let cargv = arguments(claude)
+    assert cargv.len() == claude.command.len() + 2 && cargv[cargv.len() - 2] == "--model" && cargv[cargv.len() - 1] == "claude-opus-5-6"
     let mine = preset("custom")?.settings
     mine.command = ["ollama", "run", "llama3"]
     mine.model = "ignored"
@@ -214,6 +219,35 @@ test "settings that hold a key are recognised in every field" {
     s = preset("openai")?.settings
     s.base_url = "https://me:secret@example.com/v1"
     assert holds_key(s)
+    // Case-insensitive prefixes, JWT, UUID
+    assert looks_like_key("SK-ant-api03-abcdefghijklmnop")
+    assert looks_like_key("aizasy1234567890abcdef")
+    assert looks_like_key("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc")
+    assert looks_like_key("123e4567-e89b-12d3-a456-426614174000")
+    assert looks_like_key("123E4567-E89B-12D3-A456-426614174000")
+    // CLI key flags (with = or next arg)
+    let cmds: Vec<Vec<str>> = [["ask", "--api-key", "short"], ["ask", "-api-key=short"], ["ask", "--secret", "myval"], ["ask", "--auth-token=tok123"]]
+    for cmd in cmds {
+        let c = preset("custom")?.settings
+        c.command = cmd.clone()
+        assert holds_key(c)
+    }
+    let ok_cmd = preset("custom")?.settings
+    ok_cmd.command = ["ask", "--max-tokens", "4096"]
+    assert !holds_key(ok_cmd)
+    // URL query params containing key/token/secret
+    for url in ["https://api.example.com/v1?api_key=short", "https://api.example.com/v1?a=1&token=xyz", "https://api.example.com/v1?client_secret=123"] {
+        let u = preset("openai")?.settings
+        u.base_url = url.clone()
+        assert holds_key(u)
+    }
+    // safe_label hides blank or key-like labels
+    let lbl = preset("openai")?.settings
+    assert safe_label(lbl) == "OpenAI"
+    lbl.label = "  "
+    assert safe_label(lbl) == "Your AI"
+    lbl.label = "sk-ant-api03-abcdefghijklmnop"
+    assert safe_label(lbl) == "Your AI"
 }
 
 test "ordinary model names and paths are not mistaken for keys" {

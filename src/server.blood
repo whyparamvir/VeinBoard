@@ -32,6 +32,8 @@ pub struct Setup {
     pub port: u16
     /// This program's own file, for starting explanations.
     pub program: str
+    /// Whether this board owns the open record for `root`.
+    pub claimed: bool = false
 }
 
 pub layer Board(setup: Setup): http.App needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
@@ -86,8 +88,10 @@ pub layer Board(setup: Setup): http.App needs { std.sys.Fs, std.sys.Env, std.sys
                 13 => ai_reply(setup, std.sync.Shared.with_mutex(key, { k => !k.is_empty() })),
                 14 => {
                     let now = veinboard.worker.now_ms()
-                    let due = std.sync.Shared.with_mutex(noted, { mut t => { let is = now > t + NOTE_EVERY_MS; if is { t = now }; is } })
-                    if due { veinboard.open.page_seen(root, now) }
+                    if setup.claimed {
+                        let due = std.sync.Shared.with_mutex(noted, { mut t => { let is = now > t + NOTE_EVERY_MS; if is { t = now }; is } })
+                        if due { veinboard.open.page_seen(root, now) }
+                    }
                     agent_reply(root, now)
                 },
                 20 => {
@@ -141,8 +145,10 @@ pub layer Board(setup: Setup): http.App needs { std.sys.Fs, std.sys.Env, std.sys
                     reply(TextReply { text: done })
                 },
                 30 => {
-                    std.sync.Shared.with_mutex(noted, { mut t => t = 0 })
-                    veinboard.open.page_seen(root, 0)
+                    if setup.claimed {
+                        std.sync.Shared.with_mutex(noted, { mut t => t = 0 })
+                        veinboard.open.page_seen(root, 0)
+                    }
                     reply(TextReply { text: "" })
                 },
                 _ => refuse(404, "There is nothing here."),
@@ -162,7 +168,8 @@ priv fn same_place(old: veinboard.Settings, new: veinboard.Settings) -> bool {
 
 priv fn host_ok(host: str, port: u16) -> bool {
     let p = port.to_u64()
-    host == "127.0.0.1:$p" || host == "localhost:$p"
+    let low = std.text.ascii_lower_str(host)
+    low == "127.0.0.1:$p" || low == "localhost:$p"
 }
 
 priv fn safe(move r: http.Response) -> http.Response {
@@ -331,7 +338,7 @@ priv fn chart_reply(root: str, id: str) -> http.Response needs { std.sys.Fs } fa
 
 /// Marks an explanation as failed when its process is gone, so the board doesn't wait for ever.
 /// Returns whether it looked, which takes a moment.
-priv fn notice_death(setup: Setup, id: str, now: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+priv fn notice_death(setup: Setup, id: str, now: u64) -> bool needs { std.sys.Fs, std.sys.Process } {
     let .Some(j) = veinboard.store.load_job(setup.root, id) else { return false }
     if j.state == "asked" {
         let here = if veinboard.store.load_agent(setup.root, now) is .Some(a) { veinboard.store.is_here(a, now) } else { false }
@@ -374,7 +381,7 @@ priv fn start(setup: Setup, id: str, key: str) -> http.Response needs { std.sys.
     reply(job)
 }
 
-priv fn stop(setup: Setup, id: str) -> http.Response needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+priv fn stop(setup: Setup, id: str) -> http.Response needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let .Some(j) = veinboard.store.load_job(setup.root, id) else { return refuse(404, "Nothing is running.") }
     if j.state == "working" {
         veinboard.run.stop(j.pid, setup.program)
@@ -407,5 +414,13 @@ test "a typed key stays with the address it was typed for" {
 
 test "only this computer's address is accepted" {
     assert host_ok("127.0.0.1:7373", 7373) && host_ok("localhost:7373", 7373)
+    assert host_ok("LocalHost:7373", 7373) && host_ok("LOCALHOST:7373", 7373)
     assert !host_ok("evil.example:7373", 7373) && !host_ok("127.0.0.1:80", 7373) && !host_ok("", 7373)
+}
+
+test "Setup defaults claimed to false and carries explicit claimed" {
+    let a = Setup { root: "/p", token: "t", port: 7373, program: "veinboard" }
+    assert !a.claimed
+    let b = Setup { root: "/p", token: "t", port: 7373, program: "veinboard", claimed: true }
+    assert b.claimed
 }

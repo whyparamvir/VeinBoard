@@ -1,5 +1,5 @@
 """End-to-end: e2e.py <veinboard.exe>. Uses a copy of samples/top3 and a throwaway home folder."""
-import http.server, json, os, re, shutil, subprocess, sys, tempfile, threading, time, urllib.request, urllib.error
+import http.client, http.server, json, os, re, shutil, subprocess, sys, tempfile, threading, time, urllib.request, urllib.error
 exe = os.path.abspath(sys.argv[1]); here = os.path.dirname(os.path.abspath(__file__)); fake = os.path.join(here, "fake_ai.py"); samples = os.path.join(here, "..", "..", "samples")
 work = tempfile.mkdtemp(prefix="bb-e2e-"); root = os.path.join(work, "top3"); home = os.path.join(work, "home"); os.makedirs(home)
 shutil.copytree(os.path.join(samples, "top3"), root)
@@ -14,7 +14,14 @@ class Board:
         self.p = subprocess.Popen([exe, root, "--no-open", "--port", str(port)], stderr=subprocess.PIPE, text=True, encoding="utf-8", env=env)
         line = self.p.stderr.readline(); m = re.search(r"(http://127\.0\.0\.1:\d+)/#(\w+)", line)
         if not m: self.p.kill(); sys.exit("no address: " + line)
-        self.base, self.token = m.groups()
+        self.base, self.token = m.groups(); self.port = port
+    def raw(self, path, headers=None):
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=15)
+        try:
+            c.request("GET", path, headers=headers or {})
+            r = c.getresponse(); body = r.read()
+            return r.status, {k.lower(): v for k, v in r.getheaders()}, body
+        finally: c.close()
     def call(self, path, body=None):
         h = {"X-VeinBoard-Token": self.token, "Content-Type": "application/json"}
         r = urllib.request.Request(self.base + path, data=None if body is None else json.dumps(body).encode(), headers=h)
@@ -34,6 +41,15 @@ def use(b, mode):
     check(f"choose the AI ({mode})", s == 200 and d["settings"]["label"] == "Test AI", (s, d)); reset()
 b = Board(7421)
 try:
+    s1, _, _ = b.raw("/", {"Host": f"evil.example:{b.port}"})
+    s2, _, _ = b.raw("/api/state", {"Host": f"evil.example:{b.port}", "X-VeinBoard-Token": b.token})
+    check("a foreign Host header is refused", s1 == 403 and s2 == 403, (s1, s2))
+    s1, _, _ = b.raw("/api/state")
+    s2, _, _ = b.raw("/api/state", {"X-VeinBoard-Token": "wrong-token"})
+    check("missing or wrong token is refused", s1 == 403 and s2 == 403, (s1, s2))
+    s1, h1, _ = b.raw("/")
+    s2, h2, _ = b.raw("/api/state", {"X-VeinBoard-Token": b.token})
+    check("security headers are sent", s1 == 200 and s2 == 200 and all(h.get("content-security-policy") and h.get("x-content-type-options") == "nosniff" for h in (h1, h2)), (s1, s2, h1, h2))
     s, st = b.call("/api/state")
     ids = [p["id"] for p in st["parts"]]
     check("state lists the parts", s == 200 and "whole" in ids and "top3.totals" in ids, st)
@@ -90,7 +106,12 @@ try:
     found = [os.path.join(r, n) for r, _, ns in os.walk(work) for n in ns if KEY.encode() in open(os.path.join(r, n), "rb").read()]; check("the key is nowhere on disk", not found, found)
     s, d = b.call("/api/ai", {"settings": {**web, "base_url": "http://127.0.0.1:9/v1"}, "key": ""}); check("a new address forgets the key", not d["key_set"], d.get("key_set"))
     s, d = b.call("/api/ai", {"settings": {**web, "model": KEY}, "key": ""}); check("a key in the wrong box is refused", s == 422 and "key box" in d["error"], (s, d)); fake_server.shutdown()
+    s, _ = b.call("/api/ai", {"settings": {**web, "base_url": "http://example.com/v1", "key_env": ""}, "key": ""})
+    s2, j = b.call("/api/ai/test", {}); time.sleep(.3); d = b.wait("ai-test") if s2 == 200 else {"job": {"state": "failed", "message": j.get("error", "")}}
+    check("unencrypted remote AI address is refused", s == 200 and d["job"]["state"] == "failed" and "https://" in d["job"]["message"], (s, s2, d.get("job")))
     use(b, "good-totals"); b.call("/api/explain", {"part": "top3.totals"}); time.sleep(.3); d = b.wait("top3.totals"); check("punctuation from an AI arrives intact", "person’s" in d["saved"]["chart"]["title"], d["saved"]["chart"]["title"])
+    use(b, "html"); b.call("/api/explain", {"part": "whole"}); time.sleep(.3); d = b.wait("whole")
+    check("HTML from an AI stays plain data", d["job"]["state"] == "done" and d["saved"] and d["saved"]["chart"]["title"] == "<img src=x onerror=window.PWNED=1>" and d["saved"]["chart"]["steps"][0]["title"] == "<script>window.PWNED=1</script>", d.get("saved") or d.get("job"))
     mcp = subprocess.Popen([exe, "mcp", root], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", env=env)
     def rpc(i, method, params): mcp.stdin.write(json.dumps({"jsonrpc": "2.0", "id": i, "method": method, "params": params}) + "\n"); mcp.stdin.flush(); return json.loads(mcp.stdout.readline())
     r = rpc(1, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "e2e", "version": "1"}}); check("MCP answers", "result" in r, r)
@@ -100,6 +121,12 @@ try:
     r = tool(3, "get_part", {"part": "whole"}); check("an AI app can read a part", not r.get("isError") and "top3" in r["content"][0]["text"], r)
     r = tool(4, "submit_chart", {"part": "whole", "chart": json.load(open(os.path.join(samples, "whole.chart.json"), encoding="utf-8")), "by": "An MCP app"}); check("an AI app can hand in a chart", not r.get("isError"), r)
     s, d = b.call("/api/chart?part=whole"); check("the board shows who wrote it", d["saved"]["by"].startswith("An MCP app") and d["state"] == "fresh", d["saved"]["by"])
+    ranged = json.load(open(os.path.join(samples, "totals.chart.json"), encoding="utf-8"))
+    next(st for st in ranged["steps"] if st["id"] == "s4")["covers"] = ["top3.totals:12-14"]
+    r = tool(5, "submit_chart", {"part": "top3.totals", "chart": ranged, "by": "An MCP app"}); check("MCP accepts a line range in covers", not r.get("isError"), r)
+    s, d = b.call("/api/feedback", {"part": "top3.totals", "steps": ["s4"], "text": "Keep going past a bad line."})
+    s2, fd = b.call("/api/findings")
+    check("findings resolve a line range in covers", s == 200 and s2 == 200 and "main.blood:12-14" in fd["text"] and "no particular lines" not in fd["text"], (s, s2, fd))
     mcp.stdin.close(); check("MCP ends with the app", mcp.wait(10) == 0)
     f = os.path.join(root, "main.blood"); src = open(f, encoding="utf-8").read()
     open(f, "w", encoding="utf-8", newline="").write("// a comment on top\n" + src); s, d = b.call("/api/chart?part=top3.totals"); check("moving code down doesn't make a chart old", d["state"] == "fresh", d["state"])

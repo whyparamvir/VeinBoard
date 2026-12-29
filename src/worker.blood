@@ -47,19 +47,21 @@ priv fn chosen() -> veinboard.Settings needs { std.sys.Env, std.sys.Fs } fails {
 
 priv fn try_out(root: str, key: str, started: u64) needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { veinboard.AiError } {
     let s = chosen()?
-    progress(root, "ai-test", "working", "Asking ${s.label}", started)
+    let who = veinboard.ai.safe_label(s)
+    progress(root, "ai-test", "working", "Asking $who", started)
     let q = veinboard.Ask {
         system: "You reply only with the requested JSON.",
         prompt: r#"Reply with exactly this JSON and nothing else: {"ready": true}"#,
         schema: r#"{"type":"object","properties":{"ready":{"type":"boolean"}},"required":["ready"],"additionalProperties":false}"#,
     }
     let text = veinboard.ai.ask(s, q, key)?
-    if !text.contains("ready") { fail veinboard.AiError { message: "${s.label} answered, but not in the way VeinBoard needs. Try another model." } }
-    progress(root, "ai-test", "done", "${s.label} is connected.", started)
+    if !text.contains("ready") { fail veinboard.AiError { message: "$who answered, but not in the way VeinBoard needs. Try another model." } }
+    progress(root, "ai-test", "done", "$who is connected.", started)
 }
 
 priv fn explain_part(root: str, id: str, key: str, started: u64) needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { veinboard.AiError } {
     let s = chosen()?
+    let who = veinboard.ai.safe_label(s)
     progress(root, id, "working", "Reading the program", started)
     let project = veinboard.scan.project(root) ?? fail veinboard.AiError { message: "The program’s folder can’t be read. Check that it still exists." }
     let found = veinboard.facts.part(project, id) ?? fail veinboard.AiError { message: "This part is no longer in the program." }
@@ -70,7 +72,7 @@ priv fn explain_part(root: str, id: str, key: str, started: u64) needs { std.sys
     let issues: Vec<veinboard.Issue> = []
     let why = ""
     for n in 1..=TRIES {
-        progress(root, id, "working", if n == 1 { "Asking ${s.label}" } else { "Asking ${s.label} to fix what it missed (try $n of $TRIES)" }, started)
+        progress(root, id, "working", if n == 1 { "Asking $who" } else { "Asking $who to fix what it missed (try $n of $TRIES)" }, started)
         let text = veinboard.ai.ask(s, veinboard.prompt.ask(part, last, issues), key)?
         match (try veinboard.prompt.reply(text)) {
             .Err(bad) => {
@@ -85,7 +87,7 @@ priv fn explain_part(root: str, id: str, key: str, started: u64) needs { std.sys
                 // The AI is asked to fix what it wrote, but what people may end up with is the
                 // repaired chart. A later try as good as an earlier one had more to go on.
                 let (shown, left) = veinboard.check.mend(chart, part)
-                if best is .None || left.len() <= best_issues.len() {
+                if drawable(shown) && (best is .None || left.len() <= best_issues.len()) {
                     best = .Some(shown)
                     best_issues = left
                 }
@@ -94,11 +96,16 @@ priv fn explain_part(root: str, id: str, key: str, started: u64) needs { std.sys
         }
     }
     let .Some(chart) = best else {
-        fail veinboard.AiError { message: if why == "" { "${s.label} couldn’t make a usable chart of this. Try again, or choose a stronger model." } else { "${s.label} didn’t reply in a form VeinBoard can read. Try again, or choose another model." } }
+        fail veinboard.AiError { message: if why == "" { "$who couldn’t make a usable chart of this. Try again, or choose a stronger model." } else { "$who didn’t reply in a form VeinBoard can read. Try again, or choose another model." } }
     }
-    let saved = veinboard.SavedChart { part: id.clone(), fingerprint: veinboard.facts.fingerprint(part), by: s.label.clone(), chart, issues: best_issues }
+    let saved = veinboard.SavedChart { part: id.clone(), fingerprint: veinboard.facts.fingerprint(part), by: who.clone(), chart, issues: best_issues }
     veinboard.store.save_chart(root, saved) ?? fail veinboard.AiError { message: "The chart couldn’t be saved. Check that the program’s folder can be written to." }
-    progress(root, id, "done", "Explained by ${s.label}.", started)
+    progress(root, id, "done", "Explained by $who.", started)
+}
+
+/// A mended chart people can look at: at least one step, and not too many to draw.
+priv fn drawable(chart: veinboard.Chart) -> bool {
+    chart.steps.len() > 0 && chart.steps.len() <= 40
 }
 
 /// A chart people can look at, even if something is missing from it.
@@ -125,4 +132,36 @@ pub fn accept(root: str, part: veinboard.Part, chart: veinboard.Chart, by: str) 
         }
     }
     Accepted { saved: ok, issues }
+}
+
+test "usable rejects shape issues and allows content issues" {
+    assert usable([])
+    assert usable([veinboard.Issue { kind: "uncovered", text: "Missing.", fix: "Cover it." }])
+    assert !usable([veinboard.Issue { kind: "shape", text: "Broken.", fix: "Fix it." }])
+}
+
+test "drawable accepts 1 to 40 steps" {
+    let step = veinboard.Step { id: "s1", title: "Do it", detail: "", kind: "end", inside: "", label: "", covers: [], notes: [], explain: [], opens: "" }
+    assert !drawable(veinboard.Chart { title: "T", gist: "G", steps: [] })
+    assert drawable(veinboard.Chart { title: "T", gist: "G", steps: [step.clone()] })
+    assert drawable(veinboard.Chart { title: "T", gist: "G", steps: [step.clone() for _ in 0..40] })
+    assert !drawable(veinboard.Chart { title: "T", gist: "G", steps: [step.clone() for _ in 0..41] })
+}
+
+test "accept saves usable charts, completes asked jobs, and refuses broken shape" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p")?
+        let func = veinboard.Func { id: "app.go", name: "go", file: "main.blood", line: 1, end_line: 3, doc: "", signature: "fn go()", source: ["fn go() {", "    let x = 1", "}"], is_test: false }
+        let part = veinboard.Part { id: "app.go", funcs: [func], helpers: [], covers: ["app.go:2"], facts: [] }
+        let broken = veinboard.Chart { title: "Go", gist: "Runs.", steps: [veinboard.Step { id: "s1", title: "Do it", detail: "", kind: "step", inside: "", label: "", covers: ["app.go:2"], notes: [], explain: [], opens: "" }] }
+        let refused = accept("/p", part, broken, "Claude Code")?
+        assert !refused.saved && !refused.issues.is_empty()
+        assert veinboard.store.load_chart("/p", "app.go") is .None
+        veinboard.store.save_job("/p", veinboard.Job { part: "app.go", state: "asked", message: "Asking", pid: 0, started_ms: 1 })?
+        let good = veinboard.Chart { title: "Go", gist: "Runs.", steps: [veinboard.Step { id: "s1", title: "Do it", detail: "", kind: "end", inside: "", label: "", covers: ["app.go:2"], notes: [], explain: [], opens: "" }] }
+        let kept = accept("/p", part, good, "Claude Code")?
+        assert kept.saved && kept.issues.is_empty()
+        assert veinboard.store.load_chart("/p", "app.go") is .Some(s) && s.by == "Claude Code"
+        assert veinboard.store.load_job("/p", "app.go") is .Some(j) && j.state == "done" && j.message == "Explained by Claude Code."
+    }
 }

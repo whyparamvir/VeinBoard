@@ -21,13 +21,15 @@ priv struct Vocabulary {
     facts: Set<str>
     /// Everything inside quotes in the code. A person using the program may see it, so it isn't code.
     shown: str
+    /// Whole words from `shown` (and their dotted pieces), so substrings like "len" in "length" don't match.
+    shown_words: Set<str>
     /// The code holds a loop with no stated end.
     endless: bool
     loops: bool
 }
 
 priv fn vocabulary(part: veinboard.Part) -> Vocabulary {
-    let v = Vocabulary { names: Set.new(), errors: Set.new(), funcs: Set.new(), facts: Set.new(), shown: "", endless: false, loops: false }
+    let v = Vocabulary { names: Set.new(), errors: Set.new(), funcs: Set.new(), facts: Set.new(), shown: "", shown_words: Set.new(), endless: false, loops: false }
     for f in part.funcs {
         read_code(std.text.join(f.source, "\n"), mut v)
         read_code(f.signature, mut v)
@@ -44,6 +46,14 @@ priv fn vocabulary(part: veinboard.Part) -> Vocabulary {
     for fact in part.facts {
         let _ = v.facts.insert(fact.id.clone())
         read_fact(fact.text, mut v)
+    }
+    for w in words_of(v.shown) {
+        let _ = v.shown_words.insert(w.text.clone())
+        if w.text.contains(".") {
+            for piece in w.text.split(".") {
+                if !piece.is_empty() { let _ = v.shown_words.insert(piece.clone()) }
+            }
+        }
     }
     v
 }
@@ -319,9 +329,9 @@ priv fn is_code(w: Word, text: str, v: Vocabulary) -> bool {
     let t = w.text
     if is_plain(t) && !(w.at > 0 && text.byte(w.at - 1) == '.') {
         // Most words end here: small letters only, so just the shorthand list can tell.
-        return v.names.contains(t) && one_of(t, SHORTHAND) && !v.shown.contains(t)
+        return v.names.contains(t) && one_of(t, SHORTHAND) && !v.shown_words.contains(t)
     }
-    if v.shown.contains(t) { return false }
+    if v.shown_words.contains(t) { return false }
     if v.facts.contains(t) { return true }
     if t.contains(".") { return is_dotted_name(t, v) }
     let name = known_as(t, v)

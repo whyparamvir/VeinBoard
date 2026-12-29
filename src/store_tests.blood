@@ -215,13 +215,33 @@ test "lines are grouped by function and joined into ranges" {
     assert places(shop(), covers) == "pay.blood:12-14, pay.blood:16 in shop.pay; main.blood:4 in shop.main; line 2 of gone.fn, which is no longer in the project"
 }
 
+test "line ranges, overview ids and test ids with colons are placed properly" {
+    assert places(shop(), ["shop.pay:12-14", "shop.pay:15–16", "shop.pay:20—20", "shop.pay:18-12"]) == "pay.blood:12-16, pay.blood:20 in shop.pay"
+    assert places(shop(), ["shop.pay:10-1000000000"]) == "pay.blood:10-1000000000 in shop.pay"
+    assert places(shop(), ["shop.pay", "shop.main", "gone.fn", "gone.fn"]) == "pay.blood:10-30 in shop.pay; main.blood:3-8 in shop.main; gone.fn, which is no longer in the project"
+    let with_test = shop()
+    with_test.funcs.push(func("ns.test:a:b", "pay_tests.blood", 10, 20))
+    assert places(with_test, ["ns.test:a:b:14", "ns.test:a:b:15-17"]) == "pay_tests.blood:14-17 in ns.test:a:b"
+    assert places(shop(), ["ns.test:a:b:14"]) == "line 14 of ns.test:a:b, which is no longer in the project"
+}
+
 test "line numbers that can't be right any more are pointed out" {
     let c = saved("shop.pay", ["Read"])
     c.fingerprint = fingerprint_now("shop.pay")
     assert !has_moved(shop(), c)
+    let ranged = c.clone()
+    ranged.chart.steps[0].covers = ["shop.pay:12-14"]
+    assert !has_moved(shop(), ranged)
+    let past_end = c.clone()
+    past_end.chart.steps[0].covers = ["shop.pay:25-31"]
+    assert has_moved(shop(), past_end)
     let project = shop()
     project.funcs[1].line = 40
     project.funcs[1].end_line = 60
+    assert has_moved(project, ranged)
+    let bare = c.clone()
+    bare.chart.steps[0].covers = ["shop.pay"]
+    assert !has_moved(project, bare)
     let text = findings_text(project, kept([mark("s1", "Read", "wrong")], []), [c])
     assert text.contains("so the line numbers may be off")
 }

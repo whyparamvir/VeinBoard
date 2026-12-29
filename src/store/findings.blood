@@ -120,17 +120,28 @@ priv fn code_of(project: veinboard.Project, saved: Option<veinboard.SavedChart>,
     if found.is_empty() { "no particular lines" } else { found }
 }
 
-/// `covers` ("<function id>:<line>") as "main.blood:12-16, main.blood:20 in top3.totals", one such
-/// group for each function.
+/// `covers` ("<function id>:<line>", "<function id>:<from>-<to>", or "<function id>") as
+/// "main.blood:12-16, main.blood:20 in top3.totals", one such group for each function.
 priv fn places(project: veinboard.Project, covers: Vec<str>) -> str {
-    let lines: Map<str, Vec<u64>> = Map.new()
+    let lines: Map<str, Vec<(u64, u64)>> = Map.new()
+    let gone: Vec<str> = []
     for c in covers {
-        if split_cover(c) is .Some((id, line)) { lines.push_entry(id, line) }
+        let whole = c.trim()
+        if whole.is_empty() { continue }
+        let direct = project.funcs.find_index { f => f.id == whole }
+        if direct is .Some(i) {
+            let f = project.funcs[i]
+            lines.push_entry(f.id.clone(), (f.line, std.num.max(f.line, f.end_line)))
+        } else if split_cover(whole) is .Some((id, from, to)) {
+            lines.push_entry(id, (from, to))
+        } else if is_bare_func_id(whole) && !gone.contains(whole) {
+            gone.push(whole)
+        }
     }
     let groups: Vec<str> = []
     lines.for_each { id, all =>
         let sorted = all.clone()
-        sorted.sort()
+        sorted.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
         let at = project.funcs.find_index { f => f.id == id }
         if at is .Some(i) {
             let file = project.funcs[i].file.clone()
@@ -140,27 +151,55 @@ priv fn places(project: veinboard.Project, covers: Vec<str>) -> str {
             groups.push("line ${std.text.join(ranges(sorted), ", ")} of ${one_line(id)}, which is no longer in the project")
         }
     }
+    for id in gone {
+        if !lines.contains(id) { groups.push("${one_line(id)}, which is no longer in the project") }
+    }
     std.text.join(groups, "; ")
 }
 
-/// The function id and line in a reference such as "top3.totals:8".
-priv fn split_cover(cover: str) -> Option<(str, u64)> {
-    let pieces = cover.split(":")
-    if pieces.len() != 2 { return .None }
-    let line = std.num.parse_u64(pieces[1]) catch { std.Malformed { .. } | std.Overflow {} => return .None }
-    .Some((pieces[0].clone(), line))
+/// Whether `id` looks like a bare function id from an overview chart (e.g. "top3.totals"), rather
+/// than a malformed line reference or stray words.
+priv fn is_bare_func_id(id: str) -> bool {
+    !id.contains(":") && id.contains(".") && !id.starts_with(".") && !id.ends_with(".") && std.text.split_whitespace(id).len() == 1
 }
 
-/// Sorted lines as "12-16" and "20".
-priv fn ranges(lines: Vec<u64>) -> Vec<str> {
-    let out: Vec<str> = []
-    let from: u64 = 0
-    for i in 0..lines.len() {
-        if i > 0 && lines[i] <= lines[i - 1] + 1 { continue }
-        if i > 0 { out.push(span(lines[from], lines[i - 1])) }
-        from = i
+/// The function id and line range in a reference such as "top3.totals:8", "top3.totals:12-14",
+/// or "ns.test:my test:14".
+priv fn split_cover(cover: str) -> Option<(str, u64, u64)> {
+    let at = std.text.rfind(cover, ":") ?? return .None
+    let id = cover[..at].trim()
+    if id.is_empty() { return .None }
+    let tail = cover[at + 1..].clone().replace("–", "-").replace("—", "-")
+    let from_text = tail.clone()
+    let to_text = tail.clone()
+    if tail.contains("-") {
+        let halves = tail.split_once("-") ?? return .None
+        from_text = halves.before.clone()
+        to_text = halves.after.clone()
     }
-    if lines.len() > 0 { out.push(span(lines[from], lines[lines.len() - 1])) }
+    let from = std.num.parse_u64(from_text.trim()) ?? return .None
+    let to = std.num.parse_u64(to_text.trim()) ?? return .None
+    if to < from { return .None }
+    .Some((id, from, to))
+}
+
+/// Sorted line intervals as "12-16" and "20".
+priv fn ranges(lines: Vec<(u64, u64)>) -> Vec<str> {
+    let out: Vec<str> = []
+    if lines.is_empty() { return out }
+    let from = lines[0].0
+    let to = lines[0].1
+    for i in 1..lines.len() {
+        let next = lines[i]
+        if next.0 <= to || next.0 - 1 == to {
+            if next.1 > to { to = next.1 }
+        } else {
+            out.push(span(from, to))
+            from = next.0
+            to = next.1
+        }
+    }
+    out.push(span(from, to))
     out
 }
 
@@ -172,9 +211,12 @@ priv fn has_moved(project: veinboard.Project, saved: veinboard.SavedChart) -> bo
     // A function that only slid down the file keeps its fingerprint.
     for step in saved.chart.steps {
         for c in step.covers {
-            let .Some((id, line)) = split_cover(c) else { continue }
+            let whole = c.trim()
+            let direct = project.funcs.find_index { f => f.id == whole }
+            if direct is .Some(_) { continue }
+            let .Some((id, from, to)) = split_cover(whole) else { continue }
             let at = project.funcs.find_index { f => f.id == id }
-            if at is .Some(i) && (line < project.funcs[i].line || line > project.funcs[i].end_line) { return true }
+            if at is .Some(i) && (from < project.funcs[i].line || to > project.funcs[i].end_line) { return true }
         }
     }
     false

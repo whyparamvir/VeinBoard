@@ -331,11 +331,21 @@ test "a server's own words are kept only when short, and never hold a key" {
 }
 
 test "anything that looks like a key is taken out" {
-    for key in ["sk-ant-api03-AbCdEf_123-xyz", "AIzaSyD-1234567890abcdefghijklmnopqrstu", "gsk_abcdefgh12345678", "0123456789abcdef0123456789abcdef", "sk-ab********wxyz"] {
+    for key in ["sk-ant-api03-AbCdEf_123-xyz", "AIzaSyD-1234567890abcdefghijklmnopqrstu", "gsk_abcdefgh12345678", "0123456789abcdef0123456789abcdef", "sk-ab********wxyz", "ghp_1234567890abcdefghij", "AKIAIOSFODNN7EXAMPLE", "sk-****", "123e4567-e89b-12d3-a456-426614174000"] {
         assert without_keys("key=$key.", "") == "key=(key removed)."
     }
     let fine = "claude-haiku-4-5-20251001 took a risk-free task at 10:30, “naïve” 😀"
     assert without_keys(fine, "") == fine
+}
+
+test "a key pasted into the model name or label is never shown in errors" {
+    let st = test_settings("openai", "https://api.example.com/v1")
+    st.label = "sk-ant-api03-abcdefghijklmnop"
+    st.model = "sk-proj-secret1234567890"
+    let s = server(st, "sk-proj-secret1234567890")?
+    assert s.name == "Your AI"
+    let m = trouble(s, 404, r#"{"error":{"message":"model not found","code":"model_not_found"}}"#).message
+    assert m.contains("Your AI") && m.contains("(key removed)") && !m.contains("sk-proj-") && !m.contains("sk-ant-")
 }
 
 test "curl's own failures are explained" {
@@ -346,7 +356,8 @@ test "curl's own failures are explained" {
     assert curl_trouble(away, 28, "curl: (28) Connection timed out after 10002 milliseconds", 240).message.contains("Can't reach")
     assert curl_trouble(away, 28, "curl: (28) Operation timed out after 240001 milliseconds with 0 bytes received", 240).message.contains("4 minutes")
     assert curl_trouble(away, 60, "", 240).message.contains("protected connection")
-    assert curl_trouble(away, 99, "", 240).message.contains("99")
+    let other = curl_trouble(away, 99, "", 240).message
+    assert other.contains("connection failed") && !other.contains("curl")
 }
 
 // Picking a model

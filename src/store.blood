@@ -149,11 +149,50 @@ pub fn warning(root: str) -> str needs { std.sys.Fs } {
     // Looking at the review puts it aside if it is damaged, so this can come before any other call.
     let _ = load_kept(root)
     let blocked = look<Kept>(review_file(dir)) is .Damaged | .Refused(_)
-    warning_text(shown(dir), blocked, damaged_in(dir), damaged_in("$dir/charts"), damaged_in("$dir/jobs"))
+    let jobs = damaged_in("$dir/jobs")
+    jobs.append_move(damaged_in("$dir/jobs/live"))
+    warning_text(shown(dir), blocked, damaged_in(dir), damaged_in("$dir/charts"), jobs)
+}
+
+/// Whether `root` already has a `.veinboard` store folder.
+pub fn has_store(root: str) -> bool needs { std.sys.Fs } {
+    let dir = folder(root) catch { std.sys.IoError { .. } => return false }
+    std.sys.Fs.exists(dir) ?? false
+}
+
+/// Marks a connected agent as gone right away, if its live file exists. Does not create `.veinboard`.
+pub fn leave_agent(root: str, pid: u64, name: str, now: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = folder(root)?
+    let path = "$dir/jobs/live/agent-$pid.json"
+    if !(std.sys.Fs.exists(path) ?? false) { return }
+    let seen_ms = if now > GONE_MS + 1 { now - (GONE_MS + 1) } else { 0 }
+    let agent = veinboard.Agent { name: name.clone(), waiting: false, seen_ms }
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(std.json.encode(agent)))?
 }
 
 /// Names of the files put aside in `dir`.
 priv fn damaged_in(dir: str) -> Vec<str> needs { std.sys.Fs } {
     let all = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return [] }
     [e.name.clone() for e in all if e.name.contains(".json.damaged-")]
+}
+
+test "warning notices damaged files in jobs/live" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p/.veinboard/jobs/live")?
+        std.sys.write_text("/p/.veinboard/jobs/live/sent.json.damaged-1", "bad")?
+        assert warning("/p").contains(".veinboard/jobs")
+    }
+}
+
+test "has_store and leave_agent never create .veinboard and mark leaving agents gone" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p")?
+        assert !has_store("/p")
+        leave_agent("/p", 42, "Claude Code", 100_000)?
+        assert !has_store("/p")
+        save_agent("/p", 42, veinboard.Agent { name: "Claude Code", waiting: true, seen_ms: 100_000 })?
+        assert has_store("/p")
+        leave_agent("/p", 42, "Claude Code", 100_000)?
+        assert load_agent("/p", 100_000) is .Some(a) && a.name == "Claude Code" && !a.waiting && !is_here(a, 100_000)
+    }
 }

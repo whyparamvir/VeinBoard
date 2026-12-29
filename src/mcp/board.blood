@@ -24,6 +24,8 @@ pub service Board {
     fn show() -> Option<str>;
     /// Tells the board that the agent `name` is here, and whether it waits.
     fn report(name: str, waiting: bool);
+    /// Tells the board that the agent `name` has left.
+    fn leave(name: str);
     fn now() -> u64;
 }
 
@@ -54,9 +56,13 @@ pub layer Board.Folder(move root: str, move program: str): Board needs { std.sys
     fn answer(id: str, by: str, state: str, text: str) -> bool fails { std.sys.IoError } { veinboard.store.answer_feedback(root, id, by, state, text)? }
     fn show() -> Option<str> { veinboard.open.show(root, program) }
     fn report(name: str, waiting: bool) {
+        if !waiting && !veinboard.store.has_store(root) { return }
         let agent = veinboard.Agent { name: name.clone(), waiting, seen_ms: veinboard.worker.now_ms() }
         // Only for show: the agent works without it.
         let _ = try veinboard.store.save_agent(root, std.os.current_pid().to_u64(), agent)
+    }
+    fn leave(name: str) {
+        let _ = try veinboard.store.leave_agent(root, std.os.current_pid().to_u64(), name, veinboard.worker.now_ms())
     }
     fn now() -> u64 { veinboard.worker.now_ms() }
 }

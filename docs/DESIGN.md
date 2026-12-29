@@ -103,7 +103,7 @@ server listens on `127.0.0.1` only and checks `Host`. Errors are `{"error": "pla
 | Request | Reply |
 |---|---|
 | `GET /api/state` | `{project: {name, files, entry}, settings: Settings, parts: [{id, title, doc, is_test, state, checked, total}], problems: [Problem], warning}`. `state` is `none`, `fresh` or `old`. `title` is the chart's title, or a readable form of the name. |
-| `GET /api/chart?part=` | `{part, state, saved: SavedChart or null, job: Job or null, marks: [Mark], feedback: [Feedback]}` |
+| `GET /api/chart?part=` | `{part, state, note, saved: SavedChart or null, job: Job or null, marks: [Mark], feedback: [Feedback]}` |
 | `POST /api/explain` `{part}` | `Job` |
 | `POST /api/stop` `{part}` | `Job` |
 | `POST /api/mark` `{part, steps: [id], verdict}` | the same as `GET /api/chart` |

@@ -99,7 +99,7 @@ priv const DEFAULT_SECONDS: u64 = 240
 priv const MOST_SECONDS: u64 = 3600
 
 priv fn server(settings: veinboard.Settings, key: str) -> Server fails { veinboard.AiError } {
-    let name = if settings.label.trim().is_empty() { "Your AI" } else { settings.label.trim() }
+    let name = veinboard.ai.safe_label(settings)
     let style: Style = .OpenAi
     if settings.style == "anthropic" { style = .Anthropic } else if settings.style != "openai" {
         fail veinboard.AiError { message: "The settings for $name are incomplete. Choose your AI again." }
@@ -135,7 +135,7 @@ priv fn key_for(settings: veinboard.Settings, key: str) -> str needs { std.sys.E
     let name = settings.key_env.trim()
     if name.is_empty() { return "" }
     let found = std.sys.Env.var(name) ?? ""
-    if found.trim().is_empty() { fail no_key(settings.label, name) }
+    if found.trim().is_empty() { fail no_key(veinboard.ai.safe_label(settings), name) }
     found
 }
 

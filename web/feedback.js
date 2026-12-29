@@ -81,6 +81,7 @@
   const answered = () => [...replies].filter(([, r]) => r.text.trim());
   bb.unsaved = () => (key && box.value.trim() ? 1 : 0) + answered().length;
   bb.saveNow = async () => {
+    await queue;
     for (const [id, r] of answered()) await saveReply(r.part, id, r.text.trim());
     return key && box.value.trim() ? submit() : true;
   };
@@ -195,9 +196,12 @@
   function remove(f) {
     send(async () => {
       const reply = await bb.post('/api/feedback/remove', { part: f.part, id: f.id });
+      replies.delete(f.id); bb.emit('typed');
       if (f.part !== part) return;
-      removed.push(f); changed(reply); paint();
-      [...list.querySelectorAll('.link')].find(b => b.f === f)?.focus();
+      const undoable = f.steps?.length > 0 && !f.talk?.length && !f.state;
+      if (undoable) removed.push(f);
+      changed(reply); paint();
+      (undoable ? [...list.querySelectorAll('.link')].find(b => b.f === f) : list.querySelector('[data-id]') || (copy.isConnected ? copy : null))?.focus({ preventScroll: true });
     }, listFailed);
   }
   function restore(f) {
@@ -217,11 +221,11 @@
   // ---- keys ----
   box.addEventListener('keydown', e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !e.isComposing) { e.preventDefault(); submit(); } });
   document.addEventListener('keydown', e => {
-    if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey || e.repeat || e.isComposing || !steps.length || board.hidden) return;
+    if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey || e.repeat || e.isComposing || !steps.length || board.hidden || document.querySelector('#all-parts')?.hidden === false) return;
     if (e.target.closest?.('input:not([type=checkbox], [type=radio], [type=button]), textarea, select, [contenteditable]') || document.querySelector('dialog[open]')) return;
     const act = { r: () => mark('right'), w: () => mark('wrong'), n: () => box.focus() }[e.key.toLowerCase()];
     if (act) { e.preventDefault(); act(); }
   });
-  addEventListener('beforeunload', e => { if (drafts.size) e.preventDefault(); });
+  addEventListener('beforeunload', e => { if (drafts.size || answered().length) e.preventDefault(); });
   paint();
 })();

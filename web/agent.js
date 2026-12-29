@@ -3,10 +3,10 @@
 (() => {
   const el = bb.el, box = el('section', 'agent'), lead = el('p', 'lead'), more = el('p', 'quiet small'), acts = el('div', 'acts'), told = el('p', 'told');
   const make = (cls, text, act) => { const b = el('button', cls, text); b.type = 'button'; b.onclick = act; return b; };
-  box.setAttribute('aria-label', 'Your coding agent'); lead.setAttribute('role', 'status'); told.setAttribute('role', 'status');
+  box.setAttribute('aria-label', 'Your coding agent'); lead.tabIndex = -1; lead.setAttribute('role', 'status'); told.setAttribute('role', 'status');
   box.append(lead, more, acts, told); box.hidden = true;
   document.querySelector('#panel').append(box);
-  let now = null, drawn = '', timer = 0, missed = 0, busy = false;
+  let now = null, drawn = '', timer = 0, missed = 0, busy = false, poll = 0;
 
   const WORDS = { 'Claude Code': '/veinboard', Codex: '$veinboard' };
   const call = name => WORDS[name] ? `type ${WORDS[name]} there` : 'ask it there to get your VeinBoard feedback';
@@ -42,7 +42,8 @@
     try {
       // Words still in the box count too: whoever presses Send means those as well.
       if (bb.unsaved?.() && !await bb.saveNow()) { busy = false; paint(); return; }
-      now = await bb.post('/api/send');
+      const reply = await bb.post('/api/send');
+      ++poll; now = reply; bb.agent = now;
     } catch (e) { told.textContent = `Not sent. ${e.message}`; }
     busy = false; paint(); clearTimeout(timer); timer = setTimeout(look, 500); // an agent that waits has it by then
   }
@@ -64,14 +65,18 @@
 
   async function look() {
     clearTimeout(timer);
+    const mine = ++poll;
     try {
-      const was = now; now = await bb.get('/api/agent'); missed = 0; bb.agent = now;
+      const reply = await bb.get('/api/agent');
+      if (mine !== poll) return;
+      const was = now; now = reply; missed = 0; bb.agent = now;
       if (was && was.stamp !== now.stamp && !document.hidden) bb.emit('refresh');
       if (was && (was.state !== now.state || was.name !== now.name)) bb.emit('agent');
       // Someone who went to do something else sees in the tab that it's their turn.
       if (document.hidden && was && was.state !== 'waiting' && now.state === 'waiting' && !document.title.startsWith('● ')) document.title = '● ' + document.title;
       paint(); if (!was) bb.emit('agent');
     } catch (e) {
+      if (mine !== poll) return;
       if (++missed === 2) { box.hidden = false; drawn = ''; lead.textContent = 'VeinBoard has stopped'; more.textContent = 'Start it again and use the new page. Everything you saved is kept.'; acts.replaceChildren(); }
     }
     timer = setTimeout(look, missed > 1 ? 10000 : 2000);

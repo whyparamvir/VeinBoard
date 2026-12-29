@@ -27,6 +27,7 @@ priv layer Board.Desk(desk: std.sync.Shared<std.sync.Mutex<Desk>>): Board needs 
         Board.show()
     }
     fn report(name: str, waiting: bool) { std.sync.Shared.with_mutex(desk, { mut d => d.log.push("$name ${if waiting { "waits" } else { "is busy" }}") }) }
+    fn leave(name: str) { std.sync.Shared.with_mutex(desk, { mut d => d.log.push("$name left") }) }
     fn now() -> u64 { std.sync.Shared.with_mutex(desk, { d => d.now }) }
     ..
 }
@@ -161,5 +162,18 @@ test "mcp answer_feedback passes on the answer" {
         }
         assert std.sync.Shared.with_mutex(desk, { d => d.log.len() }) == 2
         assert std.sync.Shared.with_mutex(desk, { d => d.log[0].clone() }) == "Claude Desktop/done/It takes the lowest price now."
+    }
+}
+
+test "mcp closing the connection marks the agent as left" {
+    let desk = std.sync.Shared.new_mutex<Desk>(Desk {})
+    defer std.sync.Shared.release_mutex(move desk)
+    provide { std.sys.Stdio.Capture, Board.Made(ready_world()), Board.Desk(desk), std.tasks.PoolTasks, std.os.Libc } {
+        for line in [HELLO, READY, tool_call("list_parts", "{}")] {
+            std.sys.Stdio.Capture.feed_text("$line\r\n")
+        }
+        assert talk(0) == 0
+        let log = std.sync.Shared.with_mutex(desk, { d => d.log.clone() })
+        assert log.contains("Claude Desktop left")
     }
 }

@@ -24,10 +24,17 @@ pub fn part(project: veinboard.Project, id: str) -> Option<veinboard.Part> {
 
 priv fn whole(project: veinboard.Project, index: Index) -> Option<veinboard.Part> {
     let queue: Vec<u64> = []
+    let entries: Set<str> = Set.new()
     if index.ids.lookup(project.entry) is .Some(i) {
         queue.push(i)
+        let _ = entries.insert(project.funcs[i].id.clone())
     } else {
-        for i in 0..project.funcs.len() { if is_public(project.funcs[i]) { queue.push(i) } }
+        for i in 0..project.funcs.len() {
+            if is_public(project.funcs[i]) {
+                queue.push(i)
+                let _ = entries.insert(project.funcs[i].id.clone())
+            }
+        }
     }
     if queue.len() == 0 { return .None }
     // Breadth first, so what is left out for size is what lies furthest from the start.
@@ -44,7 +51,7 @@ priv fn whole(project: veinboard.Project, index: Index) -> Option<veinboard.Part
     for i in queue {
         let f = project.funcs[i]
         let more = code_size(f)
-        if size + more < MOST_CODE && funcs.len() < MOST_FUNCS {
+        if funcs.is_empty() || (size + more < MOST_CODE && funcs.len() < MOST_FUNCS) {
             size += more
             funcs.push(f.clone())
         } else {
@@ -52,15 +59,14 @@ priv fn whole(project: veinboard.Project, index: Index) -> Option<veinboard.Part
         }
     }
     let all = finish("whole", funcs, helpers, index, project.funcs)
-    .Some(if all.covers.len() > MOST_LINES { overview(all) } else { all })
+    .Some(if all.covers.len() > MOST_LINES { overview(all, entries) } else { all })
 }
 
 /// `part` seen from further away. What stays a must: each kind of thing the program does to the
-/// world outside, and every failure that reaches the function it starts in.
-priv fn overview(part: veinboard.Part) -> veinboard.Part {
+/// world outside, and every failure that reaches a function it starts in.
+priv fn overview(part: veinboard.Part, entries: Set<str>) -> veinboard.Part {
     let out = part.clone()
     out.covers = [f.id.clone() for f in part.funcs]
-    let first = part.funcs[0].id
     let seen: Set<str> = Set.new()
     for i in 0..out.facts.len() {
         let f = out.facts[i].clone()
@@ -68,7 +74,7 @@ priv fn overview(part: veinboard.Part) -> veinboard.Part {
         out.facts[i].must = if f.kind == "uses" || f.kind == "sends" {
             let from = std.text.rfind(f.text, "(") ?? 0
             seen.insert("${f.kind} ${f.text[from..]}")
-        } else { f.func == first }
+        } else { entries.contains(f.func) }
     }
     out
 }
@@ -150,7 +156,7 @@ pub fn enrich(part: veinboard.Part, root: str) -> veinboard.Part needs { std.sys
     if argv.len() > 3 {
         let folder = if root.ends_with(".blood") { std.path.parent(root) ?? "." } else { root.clone() }
         // One name `blood` doesn't know makes it report an error, but it still answers for the others.
-        let ran = try veinboard.run.program(argv, "", folder, 20)
+        let ran = try veinboard.run.program_hiding(argv, "", folder, 20, [], ["VEINBOARD_KEY"])
         if ran is .Ok(r) && !r.timed_out {
             for s in signatures(r.out, names).into_entries() { library.insert(s.0.clone(), s.1.clone()) }
         }

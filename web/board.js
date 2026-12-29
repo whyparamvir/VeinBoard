@@ -126,8 +126,8 @@
   // ---- Words around the chart ----
   // An address on this computer, and not one of the cloud models a local server can pass questions on to.
   function staysHere(ai) {
-    if (ai.kind !== 'api' || /cloud$/i.test(ai.model || '')) return false;
-    try { return /^(localhost|127(\.\d+){3}|\[::1\])$/.test(new URL(ai.base_url).hostname); } catch { return false; }
+    if (ai.kind !== 'api' || /[-:]cloud$/i.test(ai.model || '')) return false;
+    try { return /^(localhost|127\.0\.0\.1|\[::1\])$/i.test(new URL(ai.base_url).hostname); } catch { return false; }
   }
   // A connected coding agent explains parts too, unless the person chose another AI.
   const helper = () => ['', 'mcp'].includes(state.settings.kind) && ['waiting', 'working'].includes(bb.agent?.state) ? bb.agent.name : '';
@@ -272,6 +272,7 @@
   function take(reply, { mine, step } = {}) {
     // While an AI works, the server doesn't look whether the code changed and calls every chart fresh. The list of parts knows.
     if (reply.saved && reply.job?.state === 'working' && partOf(at.part)?.state === 'old') reply = { ...reply, state: 'old' };
+    if (reply.saved && reply.job?.state === 'working' && !reply.note && data?.part === reply.part && data.note) reply = { ...reply, note: data.note };
     const text = JSON.stringify(reply), was = data?.part === reply.part ? data.job?.state : '', had = !!data?.saved, isNew = data?.part !== reply.part;
     root.removeAttribute('aria-busy');
     if (text === seen && !trouble && !isNew) return schedule();
@@ -338,8 +339,11 @@
     root.setAttribute('aria-busy', 'true');
     if (!await load({ step })) return;
     const back = step || (from && order.find(id => steps.get(id).opens === from)); // coming back out lands on the step that was looked into
-    if (back && boxes.has(back)) { only(back); boxes.get(back).focus({ preventScroll: true }); if (y === undefined) boxes.get(back).scrollIntoView({ block: 'center' }); } else title.focus({ preventScroll: true });
-    if (y !== undefined || !back) scrollTo(0, y || 0);
+    if (back && boxes.has(back)) only(back);
+    if (!board.hidden) {
+      if (back && boxes.has(back)) { boxes.get(back).focus({ preventScroll: true }); if (y === undefined) boxes.get(back).scrollIntoView({ block: 'center' }); } else title.focus({ preventScroll: true });
+      if (y !== undefined || !back) scrollTo(0, y || 0);
+    }
   }
   const lookInside = id => { if (data?.part !== at.part) return; cursor = id; visit({ part: steps.get(id).opens, trail: [...at.trail, at.part] }, { push: true }); };
   addEventListener('popstate', e => { if (e.state?.part && e.state.part !== at.part) visit(e.state, { y: e.state.y || 0, step: e.state.step }); });

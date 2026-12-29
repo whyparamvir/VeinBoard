@@ -5,8 +5,8 @@ priv fn code(id: str, line: u64, text: str) -> veinboard.Func {
     let source = text.split("\n")
     let read = read_code(source, line)
     let from: u64 = 0
-    while at(read, from) != "fn" && at(read, from) != "test" { from += 1 }
-    veinboard.Func { id: id.clone(), name: leaf_of(id), file: "main.blood", line, end_line: line + source.len() - 1, doc: "", signature: shown(read, from, before(read.open), 9999), source, is_test: at(read, from) == "test" }
+    while from < read.tokens.len() && at(read, from) != "fn" && at(read, from) != "test" && at(read, from) != "prop" { from += 1 }
+    veinboard.Func { id: id.clone(), name: leaf_of(id), file: "main.blood", line, end_line: line + source.len() - 1, doc: "", signature: shown(read, from, before(read.open), 9999), source, is_test: at(read, from) == "test" || at(read, from) == "prop" }
 }
 
 priv fn project(entry: str, funcs: Vec<veinboard.Func>) -> veinboard.Project {
@@ -441,4 +441,51 @@ test "a large program gets an overview by function, a small one by line" {
     assert note(p) != ""
     let one = veinboard.facts.part(all, "app.step_1") ?? fail std.NotFound {}
     assert !is_overview(one) && one.covers.len() == 4 && note(one) == ""
+}
+
+test "prop, provide clauses and c-strings are lexed properly" {
+    let prop_func = code("app.test:holds", 1, "prop \"holds\"(n: u64) where n > 0 {\n    check(n)?\n}")
+    let .Some(p) = part(project("", [prop_func]), "app.test:holds") else { fail std.NotFound {} }
+    assert p.covers == ["app.test:holds:2"]
+    assert p.facts.len() == 1 && p.facts[0].text.ends_with("it makes the test fail")
+
+    let with_provide = code("app.test:with layer", 1, "test \"with layer\" provide { std.sys.MemFs } {\n    std.sys.Fs.read_text(\"a\")?\n}")
+    let .Some(t) = part(project("", [with_provide]), "app.test:with layer") else { fail std.NotFound {} }
+    assert t.covers == ["app.test:with layer:2"]
+    assert t.facts.len() == 2 && t.facts[0].kind == "uses" && t.facts[1].kind == "stops"
+
+    let cstr = told_of(r##"fn f(a: u64, b: u64) -> str {
+    c"hello ${a + b}"
+}"##)
+    assert cstr.len() == 0
+}
+
+test "a library overview keeps failures in every public entry as must" {
+    let funcs: Vec<veinboard.Func> = [
+        code("lib.first", 1, "pub fn first(s: str) -> u64 fails { std.Malformed } {\n    let a = parse(s)?\n    helper(a)\n}"),
+        code("lib.second", 10, "pub fn second(s: str) -> u64 fails { std.Malformed } {\n    let b = parse(s)?\n    helper(b)\n}"),
+        code("lib.helper", 20, "priv fn helper(x: u64) -> u64 fails { std.Overflow } {\n    let y = check(x)?\n    step_0(y)\n}"),
+    ]
+    for i in 0..40 {
+        let next = if i + 1 < 40 { "step_${i + 1}(n)" } else { "n" }
+        funcs.push(code("lib.step_$i", 100 + i * 10, "priv fn step_$i(n: u64) -> u64 {\n    let a = 1\n    let b = 2\n    let c = 3\n    $next\n}"))
+    }
+    let p = part(project("", funcs), "whole") ?? fail std.NotFound {}
+    assert is_overview(p)
+    let must_funcs: Vec<str> = [f.func.clone() for f in p.facts if f.must && f.kind == "stops"]
+    assert must_funcs.contains("lib.first") && must_funcs.contains("lib.second")
+    assert !must_funcs.contains("lib.helper")
+}
+
+test "a single entry function over 60,000 bytes is still included in whole" {
+    let huge = "    let s = \""
+    for _ in 0..6_500 { huge.push("0123456789") }
+    huge.push("\"")
+    let p = project("app.main", [
+        code("app.main", 1, "pub fn main() {\n$huge\n    after()\n}"),
+        code("app.after", 10, "fn after() {\n    1\n}"),
+    ])
+    let .Some(x) = part(p, "whole") else { fail std.NotFound {} }
+    assert ids(x.funcs) == "app.main" && ids(x.helpers) == "app.after"
+    assert x.covers.len() > 0
 }

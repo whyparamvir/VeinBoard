@@ -213,7 +213,7 @@ bb.voice = (() => {
       const o = bb.el('option', '', nameOf(tag)); o.value = o.lang = tag; language.append(o);
     }
     language.value = lang;
-    language.onchange = () => { lang = language.value; localFailed = false; remember('speech-language', lang); cut('Language changed. Press Speak to begin.'); };
+    language.onchange = () => { lang = language.value; localFailed = false; remember('speech-language', lang); cut(''); status.textContent = 'Language changed. Press Speak to begin.'; };
     forget.type = 'button'; forget.onclick = () => { remember('online-speech', null); choices(); cut(''); status.textContent = 'You’ll be asked first next time.'; language.focus(); };
     label.append(language); choices();
 

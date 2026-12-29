@@ -53,11 +53,28 @@ priv fn blood_files(top: str, mut problems: Vec<veinboard.Problem>) -> Vec<str> 
             let skip = e.name.starts_with(".") || e.name == "target" || e.name == "node_modules"
             if e.kind is .Dir {
                 if !skip { folders.push(path) }
+            } else if e.kind is .Symlink {
+                if skip { continue }
+                let full = std.path.join(top, path)
+                if leads_to_folder(full) {
+                    // Following it could go round in circles.
+                    report(mut problems, path, 1, "This is a link to another folder, so nothing in it was read.")
+                } else if is_blood && e.name != "package.blood" && e.name != "workspace.blood" {
+                    match (try std.sys.Fs.resolve(full)) {
+                        .Ok(target) => {
+                            if !((try std.sys.Fs.stat(target)) is .Ok(_)) {
+                                report(mut problems, path, 1, "This is a link to a file that doesn't exist, so nothing in it was read.")
+                            } else if is_inside(top, target, std.os.target() is .Windows) {
+                                files.push(path)
+                            } else {
+                                report(mut problems, path, 1, "This is a link to a file outside the project, so nothing in it was read.")
+                            }
+                        },
+                        .Err(_) => report(mut problems, path, 1, "This is a link to a file that doesn't exist, so nothing in it was read."),
+                    }
+                }
             } else if is_blood {
                 if e.name != "package.blood" && e.name != "workspace.blood" { files.push(path) }
-            } else if e.kind is .Symlink && !skip && leads_to_folder(std.path.join(top, path)) {
-                // Following it could go round in circles.
-                report(mut problems, path, 1, "This is a link to another folder, so nothing in it was read.")
             }
         }
     }
@@ -67,6 +84,22 @@ priv fn blood_files(top: str, mut problems: Vec<veinboard.Problem>) -> Vec<str> 
 
 priv fn leads_to_folder(link: str) -> bool needs { std.sys.Fs } {
     try { std.sys.Fs.stat(std.sys.Fs.resolve(link)?)?.kind is .Dir } catch { std.sys.IoError { .. } => false }
+}
+
+/// Whether `target` resolves inside folder `top`.
+priv fn is_inside(top: str, target: str, ignore_case: bool) -> bool {
+    let base = clean_path(top, ignore_case)
+    let full = clean_path(target, ignore_case)
+    if base.is_empty() || full.is_empty() { return false }
+    let prefix = if base.ends_with("/") { base } else { "$base/" }
+    full.starts_with(prefix)
+}
+
+priv fn clean_path(path: str, ignore_case: bool) -> str {
+    let s = path.replace("\\", "/")
+    if s.starts_with("//?/") { s = s[4..].clone() }
+    let norm = std.path.normalize(s)
+    if ignore_case { std.text.ascii_lower_str(norm) } else { norm }
 }
 
 /// Adds a file whose text may be damaged.
