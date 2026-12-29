@@ -1,4 +1,4 @@
-/* Shared look. Take colours and type from here, never from a literal. fonts/anton.woff2 is inlined when bundled. */
+/* Shared look. Take colours and type from here, never from a literal. The font file is built in when bundled. */
 @font-face { font-family: Anton; src: url(fonts/anton.woff2) format("woff2"); }
 :root { --blood: #dc1f3a; --stop: #ff6478; --ground: #0a0a0a; --slab: #131011; --hair: #453638; --bone: #f1e9e4; --ash: #a89a97; --picked: #2a0a10; --poster: Anton, Impact, sans-serif; }
 * { box-sizing: border-box; }

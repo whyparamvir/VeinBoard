@@ -1,7 +1,7 @@
 /// VeinBoard: explains what a Blood program does, in human language, so people can check its logic.
 Package {
     name: "veinboard"
-    version: "0.1.0"
+    version: "0.1.1"
     src: "src"
     entry: "veinboard.main"
     // Only to find this program's own file, so it can start explanations in the background.

@@ -81,7 +81,7 @@ priv fn open() -> mcp.Session fails { mcp.Error } {
         title: .Some("Review this program with VeinBoard"),
         description: .Some("Explains the program as flowcharts, shows them in the browser, and makes the changes you send back."),
     }]))?
-    let config = mcp.Session.Config { instructions: .Some(ABOUT.clone()), ..mcp.Session.Config.new("veinboard", "0.1.0") }
+    let config = mcp.Session.Config { instructions: .Some(ABOUT.clone()), ..mcp.Session.Config.new("veinboard", "0.1.1") }
     mcp.Session.new(move config, move catalog)?
 }
 
