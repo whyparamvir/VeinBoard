@@ -125,3 +125,7 @@ Run the tests with `blood test`. [AGENTS.md](AGENTS.md) has the rest of the comm
 - The full notices are in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
 
 VeinBoard isn't affiliated with Anomaly, Anthropic, OpenAI or any other company named here.
+
+## License
+
+VeinBoard is under the [MIT License](LICENSE). The parts listed under Credits keep their own licenses.
