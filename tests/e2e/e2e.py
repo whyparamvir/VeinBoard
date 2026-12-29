@@ -89,7 +89,7 @@ try:
         time.sleep(.1)
     check("a job says which process it is", pid > 0); subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True)
     d = b.wait("whole", 15); check("an explanation that dies is noticed", d["job"]["state"] == "failed", d["job"]); print("     people see:", d["job"]["message"])
-    KEY = "sk-test-0123456789abcdefghijklmnop"; seen = []
+    KEY = "sk-" + "test-0123456789abcdefghijklmnop"; seen = []
     class Fake(http.server.BaseHTTPRequestHandler):
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"]))); seen.append((self.path, self.headers.get("Authorization"), body))

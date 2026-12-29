@@ -202,14 +202,16 @@ test "damaged or foreign settings count as no choice" {
     assert s.preset == "claude" && s.timeout_s == 240
 }
 
+priv fn fake_key(prefix: str, rest: str) -> str { "$prefix$rest" }
+
 test "settings that hold a key are recognised in every field" {
-    let key = "sk-ant-api03-abcdefghijklmnop"
+    let key = fake_key("sk-ant-", "api03-abcdefghijklmnop")
     let s = preset("openai")?.settings
     assert !holds_key(s)
     s.model = key.clone()
     assert holds_key(s)
     s = preset("openai")?.settings
-    s.key_env = "AIzaSyA1234567890abcdef"
+    s.key_env = fake_key("AIza", "SyA1234567890abcdef")
     assert holds_key(s)
     s = preset("custom")?.settings
     s.command = ["ask", "--key=$key"]
@@ -220,9 +222,9 @@ test "settings that hold a key are recognised in every field" {
     s.base_url = "https://me:secret@example.com/v1"
     assert holds_key(s)
     // Case-insensitive prefixes, JWT, UUID
-    assert looks_like_key("SK-ant-api03-abcdefghijklmnop")
-    assert looks_like_key("aizasy1234567890abcdef")
-    assert looks_like_key("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc")
+    assert looks_like_key(fake_key("SK-ant-", "api03-abcdefghijklmnop"))
+    assert looks_like_key(fake_key("aiza", "sy1234567890abcdef"))
+    assert looks_like_key(fake_key("eyJ", "hbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc"))
     assert looks_like_key("123e4567-e89b-12d3-a456-426614174000")
     assert looks_like_key("123E4567-E89B-12D3-A456-426614174000")
     // CLI key flags (with = or next arg)
@@ -246,7 +248,7 @@ test "settings that hold a key are recognised in every field" {
     assert safe_label(lbl) == "OpenAI"
     lbl.label = "  "
     assert safe_label(lbl) == "Your AI"
-    lbl.label = "sk-ant-api03-abcdefghijklmnop"
+    lbl.label = fake_key("sk-ant-", "api03-abcdefghijklmnop")
     assert safe_label(lbl) == "Your AI"
 }
 
@@ -277,7 +279,7 @@ test "a saved choice comes back, and a key is refused" {
         save(s)?
         assert load() == s
         let bad = s.clone()
-        bad.command.push("sk-proj-abcdefghijklmnopqrstuvwxyz")
+        bad.command.push(fake_key("sk-proj-", "abcdefghijklmnopqrstuvwxyz"))
         let refused = try { save(bad)?
             false } catch { std.sys.IoError { path, kind } => kind is .Invalid && !path.contains("sk-") }
         assert refused && load() == s

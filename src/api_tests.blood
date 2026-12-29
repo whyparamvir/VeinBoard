@@ -6,11 +6,11 @@ priv fn test_settings(style: str, base_url: str) -> veinboard.Settings {
     veinboard.Settings { kind: "api", preset: "custom", label: "Ada", command: [], style: style.clone(), base_url: base_url.clone(), model: "m1", key_env: "", timeout_s: 240 }
 }
 
-priv fn test_openai() -> Server fails { veinboard.AiError } { server(test_settings("openai", "https://api.example.com/v1"), "sk-secret-1234567890")? }
+priv fn test_openai() -> Server fails { veinboard.AiError } { server(test_settings("openai", "https://api.example.com/v1"), fake_key("sk-", "secret-1234567890"))? }
 
 priv fn test_local() -> Server fails { veinboard.AiError } { server(test_settings("openai", "http://localhost:11434/v1"), "")? }
 
-priv fn test_anthropic() -> Server fails { veinboard.AiError } { server(test_settings("anthropic", ""), "sk-ant-api03-secret")? }
+priv fn test_anthropic() -> Server fails { veinboard.AiError } { server(test_settings("anthropic", ""), fake_key("sk-ant-", "api03-secret"))? }
 
 priv const SCHEMA: str = r#"{"type":"object","properties":{"title":{"type":"string"}},"required":["title"],"additionalProperties":false}"#
 
@@ -70,7 +70,7 @@ test "curl may only use https, or plain http on this computer without a proxy" {
 test "an OpenAI-style question holds the messages, the schema and nothing newer models refuse" {
     let r = question(test_openai()?, test_ask(), .Schema)
     assert r.url == "https://api.example.com/v1/chat/completions"
-    assert r.headers.contains("Authorization: Bearer sk-secret-1234567890")
+    assert r.headers.contains("Authorization: Bearer ${fake_key("sk-", "secret-1234567890")}")
     let v = std.json.Doc.parse(r.body)?
     let root = v.root()
     assert text_of(root, "model") == "m1"
@@ -99,7 +99,7 @@ test "no key means no key header" {
 test "a question to Anthropic follows its documentation" {
     let r = question(test_anthropic()?, test_ask(), .Schema)
     assert r.url == "https://api.anthropic.com/v1/messages"
-    assert r.headers.contains("anthropic-version: 2026-10-21") && r.headers.contains("x-api-key: sk-ant-api03-secret")
+    assert r.headers.contains("anthropic-version: 2026-10-21") && r.headers.contains("x-api-key: ${fake_key("sk-ant-", "api03-secret")}")
     let v = std.json.Doc.parse(r.body)?
     let root = v.root()
     assert text_of(root, "system") == "Explain it."
@@ -327,11 +327,24 @@ test "a server's own words are kept only when short, and never hold a key" {
     assert with_words(s, "No.", "Server\nis   down").message == "No. It said: “Server is   down”"
     assert with_words(s, "No.", std.text.repeat("long ", 60)).message == "No."
     assert with_words(s, "No.", "").message == "No."
-    assert with_words(s, "No.", "bad sk-secret-1234567890!").message == "No. It said: “bad (key removed)!”"
+    assert with_words(s, "No.", "bad ${fake_key("sk-", "secret-1234567890")}!").message == "No. It said: “bad (key removed)!”"
 }
 
+priv fn fake_key(prefix: str, rest: str) -> str { "$prefix$rest" }
+
 test "anything that looks like a key is taken out" {
-    for key in ["sk-ant-api03-AbCdEf_123-xyz", "AIzaSyD-1234567890abcdefghijklmnopqrstu", "gsk_abcdefgh12345678", "0123456789abcdef0123456789abcdef", "sk-ab********wxyz", "ghp_1234567890abcdefghij", "AKIAIOSFODNN7EXAMPLE", "sk-****", "123e4567-e89b-12d3-a456-426614174000"] {
+    let keys = [
+        fake_key("sk-ant-", "api03-AbCdEf_123-xyz"),
+        fake_key("AIza", "SyD-1234567890abcdefghijklmnopqrstu"),
+        fake_key("gsk_", "abcdefgh12345678"),
+        "0123456789abcdef0123456789abcdef",
+        fake_key("sk-", "ab********wxyz"),
+        fake_key("ghp_", "1234567890abcdefghij"),
+        fake_key("AKIA", "IOSFODNN7EXAMPLE"),
+        fake_key("sk-", "****"),
+        "123e4567-e89b-12d3-a456-426614174000",
+    ]
+    for key in keys {
         assert without_keys("key=$key.", "") == "key=(key removed)."
     }
     let fine = "claude-haiku-4-5-20251001 took a risk-free task at 10:30, “naïve” 😀"
@@ -340,9 +353,10 @@ test "anything that looks like a key is taken out" {
 
 test "a key pasted into the model name or label is never shown in errors" {
     let st = test_settings("openai", "https://api.example.com/v1")
-    st.label = "sk-ant-api03-abcdefghijklmnop"
-    st.model = "sk-proj-secret1234567890"
-    let s = server(st, "sk-proj-secret1234567890")?
+    st.label = fake_key("sk-ant-", "api03-abcdefghijklmnop")
+    let model_key = fake_key("sk-proj-", "secret1234567890")
+    st.model = model_key.clone()
+    let s = server(st, model_key)?
     assert s.name == "Your AI"
     let m = trouble(s, 404, r#"{"error":{"message":"model not found","code":"model_not_found"}}"#).message
     assert m.contains("Your AI") && m.contains("(key removed)") && !m.contains("sk-proj-") && !m.contains("sk-ant-")
