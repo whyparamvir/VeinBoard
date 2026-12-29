@@ -1,2 +1,6 @@
 * text=auto eol=lf
 *.woff2 binary
+
+# GitHub doesn't know Blood yet, so its language bar would show only the page and the test scripts.
+web/** -linguist-detectable
+tests/** -linguist-detectable
