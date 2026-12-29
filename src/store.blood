@@ -1,0 +1,159 @@
+/// Charts, progress and reviews, saved in `.veinboard` inside the reviewed project.
+///
+/// `review.json` holds people's work. It is only ever changed by reading it, changing it and
+/// replacing it whole under a lock, and a file that can't be read is kept, never written over.
+namespace veinboard.store
+
+pub fn load_chart(root: str, part: str) -> Option<veinboard.SavedChart> needs { std.sys.Fs } {
+    let dir = folder(root) catch { std.sys.IoError { .. } => return .None }
+    load<veinboard.SavedChart>(root, chart_file(dir, part))
+}
+
+/// Saves a chart. Marks on a chart it replaces become "again"; feedback is kept.
+///
+/// Both follow their step to the new chart by its title. A mark whose step is gone is dropped,
+/// except that "wrong" is kept as feedback. When the chart says the same as before, nothing moves.
+pub fn save_chart(root: str, saved: veinboard.SavedChart) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = ready(root)?
+    let held = hold(dir)?
+    defer std.sys.Fs.Lock.release(move held)
+    let path = chart_file(dir, saved.part)
+    let before = held_load<veinboard.SavedChart>(path)?
+    let old: Option<veinboard.Chart> = if before is .Some(b) { .Some(b.chart.clone()) } else { .None }
+    let review = held_review(dir)?
+    let next = carry(review, saved.part, old, saved.chart)
+    // The review goes first: if the computer stops in between, a step may ask to be checked
+    // again for nothing, but no step looks checked that nobody has checked.
+    if next != review { held_save(review_file(dir), next)? }
+    held_save(path, saved) catch {
+        std.sys.IoError { path: p, kind } => {
+            // Whichever of the two fails, the caller hears of it. If it is this one, some steps ask to
+            // be checked again for nothing, which is safe.
+            if next != review { held_save(review_file(dir), review)? }
+            fail std.sys.io(kind, p)
+        },
+    }
+}
+
+pub fn load_job(root: str, part: str) -> Option<veinboard.Job> needs { std.sys.Fs } {
+    let dir = folder(root) catch { std.sys.IoError { .. } => return .None }
+    load<veinboard.Job>(root, job_file(dir, part))
+}
+
+pub fn save_job(root: str, job: veinboard.Job) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = ready(root)?
+    let held = hold(dir)?
+    defer std.sys.Fs.Lock.release(move held)
+    let path = job_file(dir, job.part)
+    let _ = held_load<veinboard.Job>(path)?
+    held_save(path, job)?
+}
+
+pub fn load_review(root: str) -> veinboard.Review needs { std.sys.Fs } {
+    let kept = load_kept(root)
+    veinboard.Review { marks: kept.marks, feedback: kept.feedback }
+}
+
+priv fn load_kept(root: str) -> Kept needs { std.sys.Fs } {
+    let none = Kept { marks: [], feedback: [], was_wrong: [] }
+    let dir = folder(root) catch { std.sys.IoError { .. } => return none }
+    load<Kept>(root, review_file(dir)) ?? none
+}
+
+/// Marks several steps at once. `verdict` is "right", "wrong" or "" to clear; anything else fails
+/// as `Invalid` with the path "verdict". Steps that aren't in the saved chart are ignored.
+pub fn set_marks(root: str, part: str, steps: Vec<str>, verdict: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if verdict != "right" && verdict != "wrong" && verdict != "" { fail std.sys.io(.Invalid, "verdict") }
+    let dir = ready(root)?
+    let held = hold(dir)?
+    defer std.sys.Fs.Lock.release(move held)
+    let chosen = held_chosen(dir, part, steps)?
+    // A mark on a step that is no longer there can still be cleared.
+    let ids = if verdict == "" { steps.clone() } else { [s.id.clone() for s in chosen] }
+    let review = held_review(dir)?
+    let next = review.clone()
+    next.marks.retain { m => !(m.part == part && ids.contains(m.step)) }
+    next.was_wrong.retain { w => !(w.part == part && ids.contains(w.step)) }
+    if verdict != "" {
+        for s in chosen {
+            next.marks.push(veinboard.Mark { part: part.clone(), step: s.id.clone(), title: s.title.clone(), verdict: verdict.clone() })
+        }
+    }
+    if next != review { held_save(review_file(dir), next)? }
+}
+
+/// Adds one piece of feedback on one or more steps. Fails as `Invalid`, with the path "text" when
+/// there is nothing in the text, or "steps" when none of the steps is in the saved chart.
+///
+/// `steps` and `titles` are in chart order and match one to one. After the chart changes, `titles`
+/// can be longer: the extra ones at the end are steps the new chart no longer has.
+pub fn add_feedback(root: str, part: str, steps: Vec<str>, text: str) -> veinboard.Feedback needs { std.sys.Fs } fails { std.sys.IoError } {
+    let said = trimmed(text)
+    if said.is_empty() { fail std.sys.io(.Invalid, "text") }
+    let dir = ready(root)?
+    let held = hold(dir)?
+    defer std.sys.Fs.Lock.release(move held)
+    let chosen = held_chosen(dir, part, steps)?
+    if chosen.is_empty() { fail std.sys.io(.Invalid, "steps") }
+    let review = held_review(dir)?
+    let added = with_id(
+        review.feedback,
+        veinboard.Feedback {
+            id: "",
+            part: part.clone(),
+            steps: [s.id.clone() for s in chosen],
+            titles: [s.title.clone() for s in chosen],
+            text: said,
+        },
+    )
+    review.feedback.push(added.clone())
+    held_save(review_file(dir), review)?
+    added
+}
+
+/// The steps of `part`'s saved chart whose ids are in `steps`, in chart order.
+priv fn held_chosen(dir: str, part: str, steps: Vec<str>) -> Vec<veinboard.Step> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(saved) = held_load<veinboard.SavedChart>(chart_file(dir, part))? else { return [] }
+    saved.chart.steps.filter { s => steps.contains(s.id) }
+}
+
+/// Removes a piece of feedback. One that is already gone is fine.
+pub fn remove_feedback(root: str, id: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = ready(root)?
+    let held = hold(dir)?
+    defer std.sys.Fs.Lock.release(move held)
+    let review = held_review(dir)?
+    let count = review.feedback.len()
+    review.feedback.retain { f => f.id != id }
+    if review.feedback.len() != count { held_save(review_file(dir), review)? }
+}
+
+/// Everything marked wrong and all feedback that isn't dealt with, as text to hand to whoever changes
+/// the code. `ids` adds the id of each piece of feedback, for an agent that can answer it.
+pub fn findings(root: str, project: veinboard.Project, ids: bool = false) -> str needs { std.sys.Fs } {
+    let kept = load_kept(root)
+    let charts: Vec<veinboard.SavedChart> = []
+    for part in reviewed_parts(project, kept) {
+        if load_chart(root, part) is .Some(c) { charts.push(c.clone()) }
+    }
+    let text = findings_text(project, kept, charts, ids)
+    let problem = warning(root)
+    if problem != "" { text.push("\n\nNote: $problem") }
+    text
+}
+
+/// What people should know about files that couldn't be read, or "". It lasts until the files that
+/// were put aside are moved somewhere else.
+pub fn warning(root: str) -> str needs { std.sys.Fs } {
+    let dir = folder(root) catch { std.sys.IoError { .. } => return "" }
+    // Looking at the review puts it aside if it is damaged, so this can come before any other call.
+    let _ = load_kept(root)
+    let blocked = look<Kept>(review_file(dir)) is .Damaged | .Refused(_)
+    warning_text(shown(dir), blocked, damaged_in(dir), damaged_in("$dir/charts"), damaged_in("$dir/jobs"))
+}
+
+/// Names of the files put aside in `dir`.
+priv fn damaged_in(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let all = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return [] }
+    [e.name.clone() for e in all if e.name.contains(".json.damaged-")]
+}

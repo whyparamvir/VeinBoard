@@ -1,0 +1,177 @@
+/// Which AI to use, and how to ask it.
+namespace veinboard.ai
+
+/// How long an AI may take when the settings don't say.
+const DEFAULT_SECONDS: u64 = 240
+
+/// One way to connect, as offered on the "Choose your AI" screen.
+@derive(std.Json, Eq)
+pub struct Preset {
+    pub settings: veinboard.Settings
+    /// One sentence on what it is and who it suits.
+    pub blurb: str
+    /// True when it is ready to use on this computer.
+    pub found: bool
+    /// True when the code stays on this computer.
+    pub local: bool
+    /// What to do when it isn't ready, such as "Install it, then run `codex login`".
+    pub help: str
+}
+
+/// Every way to connect, with the ones ready on this computer first.
+pub fn presets() -> Vec<Preset> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let all: Vec<Preset> = []
+    let here = running_servers()
+    for p in catalog() {
+        let ready = p.clone()
+        if p.local {
+            ready = with_server(ready, here)
+        } else if p.settings.command.len() > 0 {
+            ready = with_tool(ready, veinboard.run.find(p.settings.command[0]) is .Some(_))
+        } else if !p.settings.key_env.is_empty() {
+            ready = with_key(ready, std.sys.Env.var_non_empty(p.settings.key_env) is .Some(_))
+        }
+        all.push(ready)
+    }
+    in_order(all)
+}
+
+/// The saved choice, or one with an empty `kind`.
+pub fn load() -> veinboard.Settings needs { std.sys.Env, std.sys.Fs } {
+    let .Some(home) = home_folder() else { return no_choice() }
+    let text = std.sys.Fs.read_text("$home/.veinboard/settings.json") catch {
+        std.sys.IoError { path: _, kind: _ } => return no_choice(),
+        std.Malformed => return no_choice(),
+    }
+    read_settings(text)
+}
+
+/// Remembers a choice. Fails with `Invalid` when a field seems to hold an API key, because a key is
+/// never written to disk.
+pub fn save(settings: veinboard.Settings) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    if holds_key(settings) { fail std.sys.io(std.sys.IoKind.Invalid, "settings that hold an API key") }
+    let home = home_folder() ?? fail std.sys.io(std.sys.IoKind.NotFound, "your home folder")
+    std.sys.Fs.make_dir_all("$home/.veinboard")?
+    std.sys.Fs.write_atomic("$home/.veinboard/settings.json", std.bytes.of_str(std.json.encode(settings)))?
+}
+
+/// Puts `q` to the chosen AI and returns its reply text. `key` is an API key held in memory, or "".
+pub fn ask(settings: veinboard.Settings, q: veinboard.Ask, key: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { veinboard.AiError } {
+    match settings.kind {
+        "api" => veinboard.api.ask(settings, q, key)?,
+        "cli" => ask_tool(settings, q)?,
+        "mcp" => fail veinboard.AiError { message: "Your AI app talks to VeinBoard, not the other way round. Open that app and ask it to explain this program with VeinBoard." },
+        _ => fail veinboard.AiError { message: "No AI is connected yet. Open the AI settings and pick one." },
+    }
+}
+
+priv fn ask_tool(settings: veinboard.Settings, q: veinboard.Ask) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { veinboard.AiError } {
+    let argv = arguments(settings)
+    if argv.len() == 0 { fail veinboard.AiError { message: "No command is set for ${shown(settings)}. Open the AI settings and type the command to run." } }
+    let input = "${q.system}\n\n${q.prompt}"
+    let seconds = if settings.timeout_s == 0 { DEFAULT_SECONDS } else { settings.timeout_s }
+    // An empty folder of its own, so the tool has no project to wander into.
+    let folder = std.r#test.TempDir.with_prefix("veinboard") catch {
+        std.sys.IoError { path: _, kind: _ } => fail veinboard.AiError { message: "VeinBoard couldn't make a temporary folder to run ${shown(settings)} in. Check that the disk isn't full, then try again." },
+    }
+    // Tools written in Python would otherwise answer in an old Windows encoding.
+    let extra: Vec<str> = ["NO_COLOR=1", "PYTHONIOENCODING=utf-8"]
+    let ran = try veinboard.run.program_hiding(argv, input, folder.path(), seconds, extra, hidden_variables(settings.preset, std.sys.Env.vars()))
+    std.r#test.TempDir.close_quiet(move folder)
+    match ran {
+        .Ok(r) => reply(settings, r, input)?,
+        .Err(e) => fail not_started(settings, e.kind),
+    }
+}
+
+/// The program and arguments to run, with the chosen model added for the tools that take one.
+priv fn arguments(settings: veinboard.Settings) -> Vec<str> {
+    let argv = settings.command.clone()
+    if argv.len() > 0 && !settings.model.is_empty() && settings.preset != "custom" {
+        argv.push("--model")
+        argv.push(settings.model.clone())
+    }
+    argv
+}
+
+/// Variables the tool must not see. It never needs VeinBoard's own key. When VeinBoard was itself
+/// started from Claude Code, that session's variables would make a second Claude Code misbehave.
+/// Outside one, the same kind of variable is the person's own setup, so it stays.
+priv fn hidden_variables(preset: str, vars: Vec<(str, str)>) -> Vec<str> {
+    let hide: Vec<str> = ["VEINBOARD_KEY"]
+    if preset == "claude" {
+        for kv in vars {
+            if (kv.0 == "CLAUDECODE" || kv.0 == "CLAUDE_CODE_ENTRYPOINT" || kv.0 == "CLAUDE_CODE_SESSION_ID") && !kv.1.is_empty() {
+                hide.push("CLAUDECODE")
+                hide.push("CLAUDE_CODE_*")
+                break
+            }
+        }
+    }
+    hide
+}
+
+priv fn no_choice() -> veinboard.Settings {
+    veinboard.Settings { kind: "", preset: "", label: "", command: [], style: "", base_url: "", model: "", key_env: "", timeout_s: DEFAULT_SECONDS }
+}
+
+/// The home folder of the person using this computer.
+pub fn home_folder() -> Option<str> needs { std.sys.Env } {
+    std.sys.Env.var_non_empty(if std.os.target() is .Windows { "USERPROFILE" } else { "HOME" })
+}
+
+/// Settings from a file's text. Anything damaged counts as no choice.
+priv fn read_settings(text: str) -> veinboard.Settings {
+    let s = std.json.decode<veinboard.Settings>(text) catch { std.json.Bad => return no_choice() }
+    if s.kind != "cli" && s.kind != "api" && s.kind != "mcp" { return no_choice() }
+    if s.timeout_s == 0 { s.timeout_s = DEFAULT_SECONDS }
+    s
+}
+
+/// Whether any field seems to hold an API key or a password.
+priv fn holds_key(s: veinboard.Settings) -> bool {
+    let fields: Vec<str> = [s.kind.clone(), s.preset.clone(), s.label.clone(), s.style.clone(), s.base_url.clone(), s.model.clone(), s.key_env.clone()]
+    for a in s.command { fields.push(a.clone()) }
+    for f in fields {
+        if looks_like_key(f) { return true }
+    }
+    // "https://name:password@host"
+    s.base_url.contains("@")
+}
+
+priv fn looks_like_key(text: str) -> bool {
+    let word = ""
+    for c in text.chars() {
+        if is_key_char(c) {
+            std.text.push_char(mut word, c)
+        } else {
+            if is_key(word) { return true }
+            word = ""
+        }
+    }
+    is_key(word)
+}
+
+priv fn is_key_char(c: u32) -> bool {
+    c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_'
+}
+
+/// A known kind of key, or a long unbroken run of letters and digits, which no name or path has.
+priv fn is_key(word: str) -> bool {
+    for start in ["sk-", "sk_", "AIza", "ghp_", "gho_", "ghu_", "github_pat_", "xai-", "gsk_", "hf_", "AKIA", "pk-", "rk_"] {
+        if word.starts_with(start) && word.len() >= start.len() + 12 { return true }
+    }
+    let run: u64 = 0
+    let digits: u64 = 0
+    for c in word.chars() {
+        if c == '-' || c == '_' {
+            run = 0
+            digits = 0
+            continue
+        }
+        run += 1
+        if c >= '0' && c <= '9' { digits += 1 }
+        if run >= 30 && digits >= 3 { return true }
+    }
+    false
+}

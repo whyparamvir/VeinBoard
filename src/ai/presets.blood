@@ -1,0 +1,256 @@
+/// The ways to connect on the "Choose your AI" screen, and what makes each one ready.
+namespace veinboard.ai
+
+/// Models on this computer are slower than online ones, so they get longer.
+const LOCAL_SECONDS: u64 = 900
+
+/// An AI server found running on this computer.
+priv struct Server {
+    preset: str
+    base_url: str
+    /// Names of the models it has.
+    models: Vec<str>
+}
+
+@derive(std.Json)
+priv struct ModelList { @std.Json(default: true) object: Option<str>, @std.Json(default: true) data: Option<Vec<ModelName>> }
+
+@derive(std.Json)
+priv struct ModelName { @std.Json(default: true) id: Option<str> }
+
+/// Where each local server listens unless told otherwise. llama.cpp moved from 8080 to 9931 in
+/// October 2026, and both are in use.
+priv fn addresses() -> Vec<(str, str)> {
+    [
+        ("ollama", "http://127.0.0.1:11434/v1"),
+        ("lmstudio", "http://127.0.0.1:1234/v1"),
+        ("llamacpp", "http://127.0.0.1:9931/v1"),
+        ("llamacpp", "http://127.0.0.1:8080/v1"),
+    ]
+}
+
+/// Asks every known address at once which models it has, waiting one second at most.
+priv fn running_servers() -> Vec<Server> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some(curl) = veinboard.run.find("curl") else { return [] }
+    let asks: Vec<std.sys.Command> = []
+    for a in addresses() {
+        let c = std.sys.command(curl)
+        for arg in ["-q", "--silent", "--noproxy", "127.0.0.1", "--connect-timeout", "0.5", "--max-time", "1", "--max-filesize", "1000000", "${a.1}/models"] { std.sys.arg(mut c, arg) }
+        c.stderr = std.sys.Stream.Null
+        c.timeout_ns = 1_500_000_000
+        asks.push(c)
+    }
+    let said = std.sys.run_batch(asks, asks.len()) catch { std.sys.IoError { path: _, kind: _ } => return [] }
+    let out: Vec<Server> = []
+    for i in 0..said.len() {
+        let a = addresses()[i]
+        if models_in(said[i].stdout) is .Some(models) { out.push(Server { preset: a.0.clone(), base_url: a.1.clone(), models }) }
+    }
+    out
+}
+
+/// The models in a server's reply, or `.None` when it isn't an AI server's reply at all: other
+/// programs answer on these ports too.
+priv fn models_in(reply: str) -> Option<Vec<str>> {
+    let list = std.json.decode<ModelList>(reply) catch { std.json.Bad => return .None }
+    if (list.object ?? "") != "list" { return .None }
+    let names: Vec<str> = []
+    if list.data is .Some(data) {
+        for m in data {
+            if m.id is .Some(id) { names.push(id.clone()) }
+        }
+    }
+    .Some(names)
+}
+
+/// A local preset, ready when its server is running and has a model.
+priv fn with_server(p: Preset, here: Vec<Server>) -> Preset {
+    let out = p.clone()
+    out.help.push(caution(p.settings.preset))
+    for s in here {
+        if s.preset != p.settings.preset { continue }
+        out.settings.base_url = s.base_url.clone()
+        if s.models.len() == 0 {
+            let get = if p.settings.preset == "ollama" { "Run `ollama pull` with a model's name in a terminal" } else { "Load one in it" }
+            out.help = "${p.settings.label} is running but has no model yet. $get, then come back here.${caution(p.settings.preset)}"
+            return out
+        }
+        out.found = true
+        let shown = ""
+        for i in 0..std.num.min(s.models.len(), 6) {
+            if i > 0 { shown.push(", ") }
+            shown.push(s.models[i])
+        }
+        let more = if s.models.len() > 6 { " and more" } else { "" }
+        out.help = "It is running. Type the name of the model to use. This computer has: $shown$more.${caution(p.settings.preset)}"
+        return out
+    }
+    out
+}
+
+/// What a person can't see going wrong. Ollama cuts long questions to the model's context length
+/// without an error, and it can pass questions on to models on its own servers.
+priv fn caution(preset: str) -> str {
+    if preset != "ollama" { return "" }
+    " With a long program, Ollama may leave part of it out without saying so. To avoid that, raise the context length in Ollama's settings, to 64,000 if this computer has the memory. Pick a model you downloaded, because Ollama's cloud models send your code out."
+}
+
+/// A command-line preset, ready when the tool is installed. Only asking it can tell whether it is
+/// still signed in.
+priv fn with_tool(p: Preset, installed: bool) -> Preset {
+    let out = p.clone()
+    out.found = installed
+    if installed { out.help = "It is installed. If it asks you to sign in: ${sign_in(p.settings.preset)}." }
+    out
+}
+
+/// An online preset, ready when its key is in the environment.
+priv fn with_key(p: Preset, set: bool) -> Preset {
+    let out = p.clone()
+    out.found = set
+    if set {
+        let pick = if p.settings.model.is_empty() { " Type the name of the model to use." } else { "" }
+        out.help = "Your key is set on this computer.$pick"
+    }
+    out
+}
+
+/// Ready ones first, then the rest of the local open-source ones, then everything else.
+priv fn in_order(all: Vec<Preset>) -> Vec<Preset> {
+    let out: Vec<Preset> = []
+    for p in all { if p.found { out.push(p.clone()) } }
+    for p in all { if !p.found && p.local { out.push(p.clone()) } }
+    for p in all { if !p.found && !p.local { out.push(p.clone()) } }
+    out
+}
+
+/// How to sign in to a command-line tool, as part of a sentence.
+priv fn sign_in(preset: str) -> str {
+    match preset {
+        "claude" => "run `claude auth login` in a terminal",
+        "codex" => "run `codex login` in a terminal",
+        "gemini" => "run `gemini` in a terminal and follow its steps",
+        "opencode" => "run `opencode` in a terminal and type `/connect`",
+        "copilot" => "run `copilot login` in a terminal",
+        _ => "run your command once in a terminal and follow its steps",
+    }
+}
+
+/// Every preset as it is before looking at this computer.
+///
+/// The command-line tools read the whole question from standard input, answer once, keep no
+/// conversation where they allow that, and can't change files. Checked in December 2026 against:
+/// code.claude.com/docs/en/cli-reference, learn.chatgpt.com/docs/non-interactive-mode,
+/// geminicli.com/docs/cli/headless, opencode.ai/docs/cli and docs.github.com/copilot (programmatic
+/// reference).
+priv fn catalog() -> Vec<Preset> {
+    [
+        tool(
+            "claude", "Claude Code",
+            ["claude", "-p", "--output-format", "json", "--tools", "", "--no-session-persistence", "--strict-mcp-config", "--setting-sources", "", "--disable-slash-commands"],
+            "Uses your Claude plan through the Claude Code tool, and counts toward that plan's limits. Your code is sent to Anthropic.",
+            "Install Claude Code from https://code.claude.com, then run `claude auth login` in a terminal.",
+        ),
+        tool(
+            "codex", "Codex",
+            ["codex", "exec", "--json", "--sandbox", "read-only", "--ephemeral", "--skip-git-repo-check", "--ignore-user-config", "--ignore-rules", "-"],
+            "Uses your ChatGPT plan through OpenAI's Codex tool, and counts toward that plan's limits. Your code is sent to OpenAI.",
+            "Install Codex from https://github.com/openai/codex, then run `codex login` in a terminal.",
+        ),
+        // Not "plan" mode: without a person present, Gemini CLI leaves it for a mode that approves everything.
+        tool(
+            "gemini", "Gemini CLI",
+            ["gemini", "--output-format", "json", "--approval-mode", "default", "--skip-trust"],
+            "Uses a Gemini Code Assist licence from work, or a paid Gemini key. Google ended personal plans in this tool in June 2026, so for those pick Google Gemini with a key instead. Your code is sent to Google.",
+            "Run `npm install -g @google/gemini-cli`, then run `gemini` in a terminal and sign in.",
+        ),
+        tool(
+            "opencode", "OpenCode",
+            ["opencode", "run", "--standalone", "--format", "json", "--agent", "plan"],
+            "An open-source tool that uses whichever AI you connected in it, so that AI sets the cost and receives your code.",
+            "Run `npm install -g @opencode/cli`, then run `opencode` in a terminal and type `/connect`.",
+        ),
+        tool(
+            "copilot", "GitHub Copilot",
+            ["copilot", "--silent", "--no-ask-user", "--available-tools=glob", "--disable-builtin-mcps", "--no-custom-instructions", "--no-color"],
+            "Uses your GitHub Copilot plan, and counts toward that plan's limits. Your code is sent to GitHub and the company behind the model.",
+            "Run `npm install -g @github/copilot`, then run `copilot login` in a terminal.",
+        ),
+        online(
+            "anthropic", "Anthropic", "anthropic", "https://api.anthropic.com", "claude-opus-5-6", "ANTHROPIC_API_KEY",
+            "Uses a key from the Claude Console. You pay for each explanation. Your code is sent to Anthropic.",
+            "Make a key at https://platform.claude.com and paste it here. It is forgotten when VeinBoard closes.",
+        ),
+        online(
+            "openai", "OpenAI", "openai", "https://api.openai.com/v1", "", "OPENAI_API_KEY",
+            "Uses a key from the OpenAI platform, which is separate from a ChatGPT plan. You pay for each explanation. Your code is sent to OpenAI.",
+            "Make a key at https://platform.openai.com, paste it here and type the name of a model from their list. The key is forgotten when VeinBoard closes.",
+        ),
+        online(
+            "google", "Google Gemini", "openai", "https://generativelanguage.googleapis.com/v1beta/openai", "", "GEMINI_API_KEY",
+            "Uses a key from Google AI Studio. The cost depends on your Google account. Your code is sent to Google.",
+            "Make a key at https://aistudio.google.com, paste it here and type the name of a Gemini model. The key is forgotten when VeinBoard closes.",
+        ),
+        online(
+            "openrouter", "OpenRouter", "openai", "https://openrouter.ai/api/v1", "", "OPENROUTER_API_KEY",
+            "One key for models from many companies, open-source ones included. You pay for each explanation unless the model is free. Your code is sent to OpenRouter and the company that runs the model.",
+            "Make a key at https://openrouter.ai, paste it here and type a model's full name as shown there. The key is forgotten when VeinBoard closes.",
+        ),
+        on_this_computer(
+            "ollama", "Ollama", "http://127.0.0.1:11434/v1",
+            "Install Ollama from https://ollama.com, get a model with `ollama pull` and its name, then type that name here.",
+        ),
+        on_this_computer(
+            "lmstudio", "LM Studio", "http://127.0.0.1:1234/v1",
+            "Install LM Studio from https://lmstudio.ai, download a model, turn on \"Start server\" in its Developer tab, then type the model's name here.",
+        ),
+        on_this_computer(
+            "llamacpp", "llama.cpp", "http://127.0.0.1:9931/v1",
+            "Start `llama-server` with a model file, then type the model's name here.",
+        ),
+        tool(
+            "custom", "Your own command", [],
+            "Any program that reads a question from its standard input and prints the answer, such as `ollama run` with a model name. The program decides the cost and where your code goes.",
+            "Type the program and its arguments. Try it in a terminal first to check that it answers without asking anything.",
+        ),
+        Preset {
+            settings: settings_for("mcp", "mcp", "An AI app with MCP", DEFAULT_SECONDS)
+            blurb: "For AI apps that can use tools through MCP: the app reads your program from VeinBoard and hands in the explanation. It uses that app's own plan, and your code goes wherever that app sends it."
+            found: false
+            local: false
+            help: "In your AI app's settings, add an MCP server that runs `veinboard mcp` with your project's folder. Then ask the app to explain the program with VeinBoard."
+        },
+    ]
+}
+
+priv fn settings_for(kind: str, preset: str, label: str, seconds: u64) -> veinboard.Settings {
+    let s = no_choice()
+    s.kind = kind.clone()
+    s.preset = preset.clone()
+    s.label = label.clone()
+    s.timeout_s = seconds
+    s
+}
+
+priv fn tool(id: str, label: str, command: Vec<str>, blurb: str, help: str) -> Preset {
+    let s = settings_for("cli", id, label, DEFAULT_SECONDS)
+    s.command = command.clone()
+    Preset { settings: s, blurb: blurb.clone(), found: false, local: false, help: help.clone() }
+}
+
+priv fn online(id: str, label: str, style: str, base_url: str, model: str, key_env: str, blurb: str, help: str) -> Preset {
+    let s = settings_for("api", id, label, DEFAULT_SECONDS)
+    s.style = style.clone()
+    s.base_url = base_url.clone()
+    s.model = model.clone()
+    s.key_env = key_env.clone()
+    Preset { settings: s, blurb: blurb.clone(), found: false, local: false, help: help.clone() }
+}
+
+priv fn on_this_computer(id: str, label: str, base_url: str, help: str) -> Preset {
+    let s = settings_for("api", id, label, LOCAL_SECONDS)
+    s.style = "openai"
+    s.base_url = base_url.clone()
+    let blurb = "Runs an open-source model on this computer with $label. It is free, needs no account, and your code stays on this computer. A small model may explain less well than an online one."
+    Preset { settings: s, blurb, found: false, local: true, help: help.clone() }
+}

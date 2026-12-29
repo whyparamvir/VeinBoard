@@ -1,0 +1,455 @@
+/// Finds and repairs the chart in whatever an AI sent back.
+///
+/// Small models wrap JSON in prose, fences, thinking and other JSON, and get details of it wrong.
+/// Anything that can only be read one way is repaired here. What an explanation says is never
+/// changed, and a gap is never filled in: the checker has to see it.
+namespace veinboard.prompt
+
+/// Far beyond any real answer. They keep a runaway one from filling the board or the disk.
+priv const MAX_REPLY: u64 = 2_000_000
+priv const MAX_STEPS: u64 = 200
+priv const MAX_LIST: u64 = 5_000
+priv const MAX_NOTES: u64 = 20
+priv const MAX_SENTENCES: u64 = 12
+priv const MAX_ID: u64 = 200
+priv const MAX_LABEL: u64 = 200
+priv const MAX_TEXT: u64 = 1_000
+
+/// How many bytes to look through in all, so a reply full of stray braces can't take forever.
+priv const MAX_LOOK: u64 = 20_000_000
+
+/// JSON kept as text inside JSON, as command-line tools send it, at most this many layers deep.
+priv const MAX_WRAPS: u64 = 3
+
+/// What has been found so far.
+priv struct Hunt {
+    best: Option<veinboard.Chart> = .None
+    look: u64 = MAX_LOOK
+    /// A chart began and never ended.
+    cut_off: bool = false
+    /// A chart with nothing in it was found.
+    empty: bool = false
+    /// The question's own example came back.
+    example: bool = false
+}
+
+/// The chart in an AI's reply, which may wrap it in prose or a code fence.
+pub fn reply(text: str) -> veinboard.Chart fails { BadReply } {
+    if text.trim_view().is_empty() { fail BadReply { message: "The AI sent back an empty answer." } }
+    if text.len() > MAX_REPLY { fail BadReply { message: "The AI’s answer was far too long to be an explanation." } }
+    let hunt = Hunt {}
+    // An AI may draft charts while thinking, so what comes after the thinking counts first.
+    let from = after_thinking(text)
+    if from > 0 { look_in(text[from..], 0, mut hunt) }
+    if hunt.best.is_none() { look_in(text, 0, mut hunt) }
+    if hunt.best is .Some(c) { return c.clone() }
+    fail BadReply { message: if hunt.cut_off {
+        "The AI’s answer was cut off before it was finished."
+    } else if hunt.example {
+        "The AI repeated the example it was given instead of explaining the code."
+    } else if hunt.empty {
+        "The AI sent back a flowchart with no steps in it."
+    } else {
+        "The AI answered, but not with a flowchart."
+    } }
+}
+
+/// Where the text after the last closing thinking tag starts, or 0.
+priv fn after_thinking(text: str) -> u64 {
+    let from: u64 = 0
+    for tag in ["</think>", "</thinking>", "</thought>", "</reasoning>"] {
+        let at = text.rfind(tag) catch { std.NotFound {} => continue }
+        from = std.num.max(from, at + tag.len())
+    }
+    from
+}
+
+/// Tries every group of braces in `text`.
+priv fn look_in(text: str, wraps: u64, mut hunt: Hunt) {
+    let at: u64 = 0
+    while hunt.look > 0 {
+        let open = text.find_from("{", at) catch { std.NotFound {} => return }
+        at = open + 1
+        let g = group(text, open)
+        hunt.look -= std.num.min(hunt.look, g.end - open)
+        if !g.closed {
+            if g.end == text.len() && text[open..].contains("\"steps\"") { hunt.cut_off = true }
+            continue
+        }
+        let doc = std.json.Doc.parse_bytes(g.json) catch { std.json.Bad { .. } => continue }
+        walk(doc.root(), wraps, mut hunt)
+        at = g.end
+    }
+}
+
+/// Looks for charts in one JSON value and everything inside it.
+priv fn walk(n: std.json.DocNode, wraps: u64, mut hunt: Hunt) {
+    match n.kind() {
+        .Object => {
+            if consider(n, mut hunt) { return }
+            let it = n.fields()
+            while it.next(n) is .Some(f) { walk(f.value, wraps, mut hunt) }
+        },
+        .Array => {
+            let it = n.elems()
+            while it.next(n) is .Some(e) { walk(e, wraps, mut hunt) }
+        },
+        .Str => {
+            let inner = n.as_str() ?? ""
+            if wraps < MAX_WRAPS && inner.contains("steps") { look_in(inner, wraps + 1, mut hunt) }
+        },
+        _ => {},
+    }
+}
+
+/// Keeps the chart in `n`, if there is one and it beats the best so far. The last one wins, since
+/// drafts come first, unless it is only a scrap of an earlier one.
+priv fn consider(n: std.json.DocNode, mut hunt: Hunt) -> bool {
+    let .Some(steps) = field(n, "steps") else { return false }
+    if !steps.is_array() { return false }
+    let c = chart_from(n, steps)
+    if c.steps.len() == 0 {
+        hunt.empty = true
+        return false
+    }
+    if (try std.json.decode<veinboard.Chart>(EXAMPLE)) is .Ok(e) && e == c {
+        hunt.example = true
+        return true
+    }
+    let before = if hunt.best is .Some(b) { b.steps.len() } else { 0 }
+    if c.steps.len() * 2 >= before { hunt.best = .Some(c) }
+    true
+}
+
+// ---- Repairing JSON ----
+
+/// One group of braces, as strict JSON.
+priv struct Group { json: std.bytes.Bytes, end: u64, closed: bool }
+
+/// The group that opens at `from`. Drops commas before a closing bracket, and mends line breaks,
+/// stray backslashes and unescaped quotes inside text. Valid JSON comes out with the same meaning.
+priv fn group(text: str, from: u64) -> Group {
+    let b: [u8] = text
+    let out = std.bytes.Bytes.new()
+    let open: Vec<u8> = []
+    let comma = false
+    let i = from
+    // Braces in prose or code seldom start the way an object does.
+    let first = after_space(b, from + 1)
+    if first < b.len() && b[first] != '"' && b[first] != '}' { return Group { json: out, end: first, closed: false } }
+    while i < b.len() {
+        let c = b[i]
+        if std.text.is_ascii_space(c) {
+            out.push_byte(' ')
+            i += 1
+            continue
+        }
+        if comma && c != '}' && c != ']' { out.push_byte(',') }
+        comma = c == ','
+        if comma {
+            i += 1
+            continue
+        }
+        if c == '"' {
+            i = quoted(b, i, mut out)
+            continue
+        }
+        if c == '{' { open.push('}') }
+        if c == '[' { open.push(']') }
+        if (c == '}' || c == ']') && (open.pop() ?? 0) != c { break }
+        out.push_byte(c)
+        i += 1
+        if open.len() == 0 { return Group { json: out, end: i, closed: true } }
+    }
+    Group { json: out, end: i, closed: false }
+}
+
+/// Copies the text that starts with the quote at `from`, and returns where it ends.
+priv fn quoted(b: [u8], from: u64, mut out: std.bytes.Bytes) -> u64 {
+    out.push_byte('"')
+    let i = from + 1
+    while i < b.len() {
+        let c = b[i]
+        i += 1
+        if c == '"' {
+            if ends_text(b, i) {
+                out.push_byte('"')
+                return i
+            }
+            out.push_str("\\\"")
+        } else if c == '\\' {
+            let next = if i < b.len() { b[i] } else { 0 }
+            if next == '\'' { continue }
+            out.push_byte('\\')
+            if is_escape(next) {
+                out.push_byte(next)
+                i += 1
+            } else {
+                out.push_byte('\\')
+            }
+        } else if c < 32 {
+            out.push_byte(' ')
+        } else {
+            out.push_byte(c)
+        }
+    }
+    i
+}
+
+priv fn is_escape(c: u8) -> bool {
+    c == '"' || c == '\\' || c == '/' || c == 'b' || c == 'f' || c == 'n' || c == 'r' || c == 't' || c == 'u'
+}
+
+/// Whether a quote just before `at` can end a piece of text, going by what follows it.
+priv fn ends_text(b: [u8], at: u64) -> bool {
+    let i = after_space(b, at)
+    if i >= b.len() { return true }
+    if b[i] != ',' { return b[i] == ':' || b[i] == '}' || b[i] == ']' }
+    // A comma inside a sentence is followed by a word, and one in JSON by a value.
+    let v = after_space(b, i + 1)
+    if v >= b.len() { return true }
+    let c = b[v]
+    let sign = c == '"' || c == '{' || c == '[' || c == '}' || c == ']' || c == '-' || std.text.is_ascii_digit(c)
+    sign || starts(b, v, b"true") || starts(b, v, b"false") || starts(b, v, b"null")
+}
+
+priv fn starts(b: [u8], at: u64, word: [u8]) -> bool {
+    at + word.len() <= b.len() && b[at..at + word.len()].eq(word)
+}
+
+priv fn after_space(b: [u8], at: u64) -> u64 {
+    let i = at
+    while i < b.len() && std.text.is_ascii_space(b[i]) { i += 1 }
+    i
+}
+
+// ---- JSON to chart ----
+
+priv fn chart_from(n: std.json.DocNode, steps: std.json.DocNode) -> veinboard.Chart {
+    let title = words(n, "title")
+    let out = veinboard.Chart {
+        title: if title.is_empty() { "What happens here" } else { title },
+        gist: words(n, "gist"),
+        steps: [],
+    }
+    let it = steps.elems()
+    while it.next(steps) is .Some(s) {
+        if out.steps.len() == MAX_STEPS { break }
+        if step_from(s) is .Some(step) { out.steps.push(step.clone()) }
+    }
+    settle_ids(mut out.steps)
+    out
+}
+
+/// One step, or `.None` when it says nothing. The code it covered then shows up as not explained,
+/// which is the truth.
+priv fn step_from(n: std.json.DocNode) -> Option<veinboard.Step> {
+    if !n.is_object() { return .None }
+    let title = words(n, "title")
+    let detail = words(n, "detail")
+    let explain = [shorten(one_line(e), MAX_TEXT) for e in list(n, "explain", MAX_SENTENCES)]
+    if title.is_empty() {
+        title = detail
+        detail = ""
+    }
+    if title.is_empty() {
+        if explain.len() == 0 { return .None }
+        title = explain[0].clone()
+    }
+    let covers: Vec<str> = []
+    for c in refs(n, "covers") { covers.push(c.clone()) }
+    .Some(veinboard.Step {
+        id: id(n, "id"),
+        title,
+        detail,
+        kind: known(plain(n, "kind"), ["step", "question", "repeat", "end"], "step"),
+        inside: id(n, "inside"),
+        label: shorten(words(n, "label"), MAX_LABEL),
+        covers,
+        notes: notes_from(n),
+        explain,
+        opens: id(n, "opens"),
+    })
+}
+
+priv fn notes_from(n: std.json.DocNode) -> Vec<veinboard.Note> {
+    let out: Vec<veinboard.Note> = []
+    let .Some(all) = field(n, "notes") else { return out }
+    if !all.is_array() {
+        if note_from(all) is .Some(x) { out.push(x.clone()) }
+        return out
+    }
+    let it = all.elems()
+    while it.next(all) is .Some(e) {
+        if out.len() == MAX_NOTES { break }
+        if note_from(e) is .Some(x) { out.push(x.clone()) }
+    }
+    out
+}
+
+/// One note, or `.None` when it has no text: keeping it would claim its facts were mentioned.
+priv fn note_from(n: std.json.DocNode) -> Option<veinboard.Note> {
+    let text = if n.is_object() { words(n, "text") } else { clean(said(n)) }
+    if text.is_empty() { return .None }
+    let about: Vec<str> = []
+    // Fact ids are "f1", "f2", and so on, but some AIs write just the number.
+    for r in refs(n, "about") { about.push(if is_number(r) { "f$r" } else { r.clone() }) }
+    .Some(veinboard.Note { kind: known(plain(n, "kind"), ["uses", "sends", "stops", "crashes", "answer"], "answer"), text, about })
+}
+
+/// The kind `s` means, ignoring case and a missing plural ending, or `otherwise`.
+priv fn known(s: str, kinds: Vec<str>, otherwise: str) -> str {
+    let low = std.text.ascii_lower_str(s.trim())
+    for k in kinds {
+        if k == low || k == "${low}s" || k == "${low}es" { return k.clone() }
+    }
+    otherwise.clone()
+}
+
+/// Gives every step an id of its own, and points each `inside` at the step it meant.
+priv fn settle_ids(mut steps: Vec<veinboard.Step>) {
+    let written: Vec<str> = [s.id.clone() for s in steps]
+    let ids: Vec<str> = []
+    for i in 0..written.len() {
+        let made = written[i].is_empty()
+        let want = if made { "s${i + 1}" } else { written[i].clone() }
+        let id = want.clone()
+        let n: u64 = 2
+        while ids.contains(id) || ((made || n > 2) && written.contains(id)) {
+            id = "$want-$n"
+            n += 1
+        }
+        ids.push(id)
+    }
+    for i in 0..steps.len() {
+        if steps[i].inside.is_empty() { continue }
+        if home(steps, i) is .Some(at) { steps[i].inside = ids[at].clone() }
+    }
+    for i in 0..steps.len() { steps[i].id = ids[i].clone() }
+    // A step can't be inside itself, however long the way round. The page would never stop drawing.
+    for i in 0..steps.len() {
+        if goes_round(steps, i) { steps[i].inside = "" }
+    }
+}
+
+/// Which step number `i` is inside, going by the ids as written: the closest earlier repeat of that
+/// name, then the closest earlier step, then a later one.
+priv fn home(steps: Vec<veinboard.Step>, i: u64) -> Option<u64> {
+    let want = steps[i].inside.clone()
+    let earlier: Option<u64> = .None
+    let at = i
+    while at > 0 {
+        at -= 1
+        if steps[at].id != want { continue }
+        if steps[at].kind == "repeat" { return .Some(at) }
+        if earlier.is_none() { earlier = .Some(at) }
+    }
+    if earlier.is_some() { return earlier }
+    for later in i..steps.len() {
+        if steps[later].id == want { return .Some(later) }
+    }
+    .None
+}
+
+priv fn goes_round(steps: Vec<veinboard.Step>, i: u64) -> bool {
+    let at = steps[i].inside.clone()
+    for _ in 0..steps.len() {
+        if at.is_empty() { return false }
+        if at == steps[i].id { return true }
+        let up = steps.find_index { s => s.id == at }
+        at = if up is .Some(j) { steps[j].inside.clone() } else { "" }
+    }
+    false
+}
+
+// ---- Forgiving access to JSON ----
+
+/// The field called `name`, whatever case the AI wrote it in.
+priv fn field(n: std.json.DocNode, name: str) -> Option<std.json.DocNode> from { n } {
+    if n.get(name) is .Some(v) { return .Some(v) }
+    let it = n.fields()
+    while it.next(n) is .Some(f) {
+        if std.text.eq_ignore_ascii_case(f.key_str(), name) { return .Some(f.value) }
+    }
+    .None
+}
+
+/// Text or a number as text, a list joined up, and "" for anything else.
+priv fn said(n: std.json.DocNode) -> str {
+    match n.kind() {
+        .Str => n.as_str() ?? "",
+        .Number => std.text.from_utf8_lossy(n.raw_bytes()),
+        .Array => {
+            let parts: Vec<str> = []
+            let it = n.elems()
+            while it.next(n) is .Some(e) {
+                if parts.len() == MAX_LIST { break }
+                if !e.is_array() { parts.push(said(e)) }
+            }
+            std.text.join(parts, " ")
+        },
+        _ => "",
+    }
+}
+
+priv fn plain(n: std.json.DocNode, name: str) -> str {
+    if field(n, name) is .Some(v) { said(v) } else { "" }
+}
+
+/// Text for people, on one line.
+priv fn words(n: std.json.DocNode, name: str) -> str { clean(plain(n, name)) }
+
+priv fn clean(s: str) -> str {
+    let line = one_line(s)
+    if says_nothing(line) { "" } else { shorten(line, MAX_TEXT) }
+}
+
+priv fn id(n: std.json.DocNode, name: str) -> str {
+    let s = plain(n, name).trim()
+    if says_nothing(s) { return "" }
+    s[0..s.floor_char_boundary(std.num.min(s.len(), MAX_ID))].clone()
+}
+
+/// Words an AI writes when it means "leave this empty".
+priv fn says_nothing(s: str) -> bool {
+    let low = std.text.ascii_lower_str(s)
+    low == "null" || low == "none" || low == "n/a"
+}
+
+/// A list of texts. One text on its own counts as a list of one.
+priv fn list(n: std.json.DocNode, name: str, max: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(v) = field(n, name) else { return out }
+    if !v.is_array() {
+        let s = said(v).trim()
+        if !s.is_empty() { out.push(s) }
+        return out
+    }
+    let it = v.elems()
+    while it.next(v) is .Some(e) {
+        if out.len() == max { break }
+        let s = said(e).trim()
+        if !s.is_empty() { out.push(s) }
+    }
+    out
+}
+
+/// A list of references, also when written as one text with commas.
+priv fn refs(n: std.json.DocNode, name: str) -> Vec<str> {
+    let is_list = if field(n, name) is .Some(v) { v.is_array() } else { false }
+    let all = list(n, name, MAX_LIST)
+    if is_list || all.len() == 0 { return all }
+    let out: Vec<str> = []
+    for r in all[0].split(",") {
+        let s = r.trim()
+        if !s.is_empty() { out.push(s) }
+    }
+    out
+}
+
+priv fn is_number(s: str) -> bool {
+    for i in 0..s.len() {
+        if !std.text.is_ascii_digit(s.byte(i)) { return false }
+    }
+    !s.is_empty()
+}

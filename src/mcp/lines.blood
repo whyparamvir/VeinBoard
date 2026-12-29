@@ -1,0 +1,87 @@
+/// The wire: one line of JSON for each message, over standard input and output.
+///
+/// Input is read by a thread of its own, so that the conversation can go on while nothing arrives.
+namespace veinboard.mcp
+
+priv const CHUNK: u64 = 65_536
+
+/// Input that has arrived, and how far it has been dealt with.
+priv struct Lines {
+    priv framer: mcp.LineFramer
+    priv got: std.bytes.Bytes
+    priv at: u64
+    priv line: std.bytes.Bytes
+    priv ended: bool
+}
+
+priv enum Next {
+    Event { event: mcp.Event }
+    /// Nothing arrived for a while.
+    Quiet
+    Ended
+}
+
+priv fn lines_of(session: mcp.Session) -> Lines fails { mcp.Error } {
+    Lines { framer: mcp.LineFramer.new(session.max_message_bytes())?, got: std.bytes.Bytes.new(), at: 0, line: std.bytes.Bytes.new(), ended: false }
+}
+
+/// Passes on everything from standard input until it ends, and then an empty piece.
+priv fn read_all(into: std.sync.Sink<Vec<u8>>) needs { std.sys.Stdio } {
+    loop {
+        let piece = std.bytes.Bytes.new()
+        let n = std.sys.Stdio.read_in_max(mut piece, CHUNK) ?? 0
+        if n == 0 {
+            let _ = into.send([])
+            return
+        }
+        if into.send(piece.into_vec()) is .Err(_) { return }
+    }
+}
+
+/// Sends what `session` has to say.
+priv fn send_all(mut session: mcp.Session) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if !session.has_outbound() { return }
+    for frame in session.take_outbound() {
+        let out = frame.bytes.clone()
+        out.push_byte('\n')
+        std.sys.Stdio.write_out_no_sigpipe(out.view_of())?
+    }
+}
+
+/// The next thing the app asks for, waiting at most `quiet_ns` for more input.
+priv fn next_from(mut l: Lines, mut session: mcp.Session, input: std.sync.Channel<Vec<u8>>, quiet_ns: u64) -> Next needs { std.sys.Stdio } fails { std.sys.IoError } {
+    loop {
+        send_all(mut session)?
+        if l.at < l.got.len() {
+            match l.framer.feed(l.got.view_range(l.at, l.got.len()), mut l.line) {
+                .Line(used) => {
+                    l.at += used
+                    if session.feed(l.line.view_of()) is .Some(event) { return .Event(event) }
+                    continue
+                },
+                .TooLong(used) => {
+                    l.at += used
+                    session.reject_oversized()
+                    continue
+                },
+                .NeedMore => (),
+            }
+        }
+        l.got.clear()
+        l.at = 0
+        if l.ended { return .Ended }
+        match move input.recv_timeout(quiet_ns) {
+            .Ok(piece) => {
+                if piece.is_empty() {
+                    l.ended = true
+                    // The last line may come without an end.
+                    if l.framer.finish_into(mut l.line) is .Line && session.feed(l.line.view_of()) is .Some(event) { return .Event(event) }
+                } else {
+                    l.got.push_bytes(piece)
+                }
+            },
+            .Err(.Timeout) => return .Quiet,
+            .Err(_) => { l.ended = true },
+        }
+    }
+}

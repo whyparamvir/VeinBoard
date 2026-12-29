@@ -1,0 +1,48 @@
+namespace veinboard.check
+
+priv fn small_part() -> veinboard.Part {
+    let f = veinboard.Func { id: "shop.go", name: "go", file: "shop.blood", line: 1, end_line: 4, doc: "", signature: "fn go()", source: ["fn go() {", "    one()", "    two()", "}"], is_test: false }
+    veinboard.Part { id: "shop.go", funcs: [f], helpers: [], covers: ["shop.go:2", "shop.go:3"], facts: [] }
+}
+
+priv fn small_step(id: str, kind: str, inside: str, covers: Vec<str>) -> veinboard.Step {
+    veinboard.Step { id: id.clone(), title: "Do a thing", detail: "", kind: kind.clone(), inside: inside.clone(), label: "", covers: covers.clone(), notes: [], explain: [], opens: "" }
+}
+
+test "a made-up reference is dropped and the rest passes" {
+    let c = veinboard.Chart { title: "Do two things", gist: "", steps: [small_step("s1", "step", "", ["shop.go:2", "shop.nope:9"]), small_step("s2", "end", "", ["shop.go:3"])] }
+    assert veinboard.check.chart(c, small_part()).len() > 0
+    let (fixed, left) = mend(c, small_part())
+    assert fixed.steps[0].covers == ["shop.go:2"] && left.len() == 0
+}
+
+test "mending never hides a line nobody explained" {
+    let c = veinboard.Chart { title: "Do two things", gist: "", steps: [small_step("s1", "end", "", ["shop.go:2", "shop.go:99"])] }
+    let (_, left) = mend(c, small_part())
+    assert left.any { i => i.kind == "uncovered" }
+}
+
+test "repeated ids and lost groups are pulled apart, and people are told" {
+    let c = veinboard.Chart { title: "Do two things", gist: "", steps: [small_step("s1", "step", "s9", ["shop.go:2"]), small_step("s1", "wat", "", ["shop.go:3"]), small_step("", "end", "s1", ["shop.go:3"])] }
+    let (fixed, left) = mend(c, small_part())
+    assert fixed.steps[0].id == "s1" && fixed.steps[1].id == "s2" && fixed.steps[2].id == "s3"
+    assert fixed.steps[1].kind == "step" && fixed.steps[0].inside == "" && fixed.steps[2].inside == ""
+    assert left.any { i => i.text.contains("wrong place") }
+}
+
+test "a good chart is left as it is" {
+    let c = veinboard.Chart { title: "Do two things", gist: "", steps: [small_step("s1", "repeat", "", ["shop.go:2"]), small_step("s2", "step", "s1", ["shop.go:3"]), small_step("s3", "end", "", ["shop.go:3"])] }
+    let (same, _) = mend(c, small_part())
+    assert same == c
+}
+
+test "an overview has to place every function, and naming one line of it is enough" {
+    let one = small_part().funcs[0].clone()
+    let two = veinboard.Func { id: "shop.stop", name: "stop", ..one.clone() }
+    let p = veinboard.Part { id: "whole", funcs: [one, two], helpers: [], covers: ["shop.go", "shop.stop"], facts: [] }
+    let all = veinboard.Chart { title: "Do two things", gist: "", steps: [small_step("s1", "step", "", ["shop.go:2"]), small_step("s2", "end", "", ["shop.stop"])] }
+    assert veinboard.check.chart(all, p).len() == 0
+    let some = veinboard.Chart { title: "Do two things", gist: "", steps: [small_step("s1", "end", "", ["shop.go"])] }
+    let left = veinboard.check.chart(some, p)
+    assert left.any { i => i.text.contains("One piece of this program") && i.fix.contains("shop.stop") }
+}

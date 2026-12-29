@@ -1,0 +1,376 @@
+namespace veinboard.api
+
+// Settings and servers to ask in the tests.
+
+priv fn test_settings(style: str, base_url: str) -> veinboard.Settings {
+    veinboard.Settings { kind: "api", preset: "custom", label: "Ada", command: [], style: style.clone(), base_url: base_url.clone(), model: "m1", key_env: "", timeout_s: 240 }
+}
+
+priv fn test_openai() -> Server fails { veinboard.AiError } { server(test_settings("openai", "https://api.example.com/v1"), "sk-secret-1234567890")? }
+
+priv fn test_local() -> Server fails { veinboard.AiError } { server(test_settings("openai", "http://localhost:11434/v1"), "")? }
+
+priv fn test_anthropic() -> Server fails { veinboard.AiError } { server(test_settings("anthropic", ""), "sk-ant-api03-secret")? }
+
+priv const SCHEMA: str = r#"{"type":"object","properties":{"title":{"type":"string"}},"required":["title"],"additionalProperties":false}"#
+
+/// Text that breaks careless quoting: quotes, backslashes, line breaks, tabs, a control character,
+/// emoji, the end of a script and things that look like curl options.
+priv const NASTY: str = "say \"hi\" \\ C:\\new\\table\r\n\turl = \"http://evil.example\"\n@file </script> 😀 \u{1} é $$HOME %{http_code}"
+
+priv fn test_ask() -> veinboard.Ask { veinboard.Ask { system: "Explain it.", prompt: NASTY.clone(), schema: SCHEMA.clone() } }
+
+/// Undoes curl's config quoting the way curl's own parser does, for the option `name`.
+priv fn check_option(text: str, name: str) -> str fails { NotFound } {
+    let start = text.find("$name = \"")? + name.len() + 4
+    let bytes = std.bytes.of_str(text)
+    let out = std.bytes.Bytes.new()
+    let i = start
+    while bytes[i] != '"' {
+        if bytes[i] == '\\' {
+            i += 1
+            let c = bytes[i]
+            out.push_byte(match c { 'n' => '\n', 'r' => '\r', 't' => '\t', _ => c })
+        } else {
+            out.push_byte(bytes[i])
+        }
+        i += 1
+    }
+    // Nothing but a line break may follow the closing quote.
+    if bytes[i + 1] != '\n' { fail NotFound {} }
+    out.to_str() ?? ""
+}
+
+priv fn message_of(status: u64, body: str) -> str fails { veinboard.AiError } { trouble(test_openai()?, status, body).message }
+
+// The request
+
+test "curl gets back exactly the body, address and headers it was given" {
+    let r = Request { url: "https://api.example.com/v1/chat/completions", headers: ["Authorization: Bearer a\"b\\c"], body: NASTY.clone(), seconds: 90 }
+    let text = config(r, Address { local: false, secure: true })
+    assert check_option(text, "data-binary")? == NASTY
+    assert check_option(text, "header")? == "Authorization: Bearer a\"b\\c"
+    assert check_option(text, "url")? == "https://api.example.com/v1/chat/completions"
+    assert check_option(text, "write-out")? == "\n%{http_code}"
+    // Every option is one line, so nothing in the body can become an option.
+    assert text.trim().lines().len() == 10
+}
+
+test "curl may only use https, or plain http on this computer without a proxy" {
+    let r = Request { url: "u", headers: [], body: "", seconds: 90 }
+    let away = config(r, Address { local: false, secure: true })
+    assert away.contains("proto = \"=https\"\n") && !away.contains("noproxy")
+    assert away.contains("max-time = 90\n") && away.contains("connect-timeout = 10\n")
+    assert away.contains("silent\n") && away.contains("show-error\n")
+    assert !away.contains("location") && !away.contains("data-binary")
+    let here = config(r, Address { local: true, secure: false })
+    assert here.contains("proto = \"=http\"\n") && here.contains("noproxy = \"*\"\n")
+}
+
+test "an OpenAI-style question holds the messages, the schema and nothing newer models refuse" {
+    let r = question(test_openai()?, test_ask(), .Schema)
+    assert r.url == "https://api.example.com/v1/chat/completions"
+    assert r.headers.contains("Authorization: Bearer sk-secret-1234567890")
+    let v = std.json.Doc.parse(r.body)?
+    let root = v.root()
+    assert text_of(root, "model") == "m1"
+    let messages = root.get("messages") ?? fail NotFound {}
+    assert messages.len() == 2
+    let user = messages.at(1) ?? fail NotFound {}
+    assert text_of(user, "role") == "user" && text_of(user, "content") == NASTY
+    let format = root.get("response_format") ?? fail NotFound {}
+    assert text_of(format, "type") == "json_schema"
+    let named = format.get("json_schema") ?? fail NotFound {}
+    assert (named.get("strict") ?? fail NotFound {}).as_bool() ?? false
+    assert (named.get("schema") ?? fail NotFound {}).encode() == SCHEMA
+    assert root.get("temperature") is .None && root.get("max_tokens") is .None
+}
+
+test "looser questions ask for any JSON, then for nothing" {
+    let s = test_openai()?
+    assert question(s, test_ask(), .Object).body.contains(r#""response_format":{"type":"json_object"}"#)
+    assert !question(s, test_ask(), .Plain).body.contains("response_format")
+}
+
+test "no key means no key header" {
+    assert question(test_local()?, test_ask(), .Plain).headers.len() == 1
+}
+
+test "a question to Anthropic follows its documentation" {
+    let r = question(test_anthropic()?, test_ask(), .Schema)
+    assert r.url == "https://api.anthropic.com/v1/messages"
+    assert r.headers.contains("anthropic-version: 2026-10-21") && r.headers.contains("x-api-key: sk-ant-api03-secret")
+    let v = std.json.Doc.parse(r.body)?
+    let root = v.root()
+    assert text_of(root, "system") == "Explain it."
+    assert ((root.get("max_tokens") ?? fail NotFound {}).as_u64() ?? 0) == 16000
+    let format = (root.get("output_config") ?? fail NotFound {}).get("format") ?? fail NotFound {}
+    assert text_of(format, "type") == "json_schema" && (format.get("schema") ?? fail NotFound {}).encode() == SCHEMA
+    assert root.get("thinking") is .None && root.get("temperature") is .None
+}
+
+test "Anthropic's default model is used when none was chosen" {
+    let chosen = test_settings("anthropic", "")
+    chosen.model = ""
+    assert server(chosen, "k")?.model == "claude-opus-5-6"
+}
+
+test "a question without a schema doesn't ask for one" {
+    let q = veinboard.Ask { system: "", prompt: "Hi", schema: "" }
+    assert first_turn(q).format is .Plain
+    assert first_turn(test_ask()).format is .Schema
+    assert !question(test_anthropic()?, q, .Plain).body.contains("system")
+}
+
+// Addresses and keys
+
+test "protected addresses and this computer are allowed" {
+    assert check_address("Ada", "https://openrouter.ai/api/v1")? == Address { local: false, secure: true }
+    for here in ["http://127.0.0.1:1234/v1", "http://localhost:11434/v1", "HTTP://LocalHost/v1", "http://[::1]:8080"] {
+        assert check_address("Ada", here)? == Address { local: true, secure: false }
+    }
+    assert check_address("Ada", "https://localhost:8443")? == Address { local: true, secure: true }
+}
+
+test "addresses that would send code unprotected are refused" {
+    for bad in ["http://api.example.com/v1", "http://localhost.evil.example/v1", "http://127.0.0.1.evil.example", "http://192.168.1.5:11434/v1", "http://[::2]:80"] {
+        let said = try check_address("Ada", bad)
+        assert said is .Err(e) && e.message.contains("https://")
+    }
+}
+
+test "addresses that hide where they lead are refused" {
+    for bad in ["http://localhost@evil.example/v1", "http://localhost\\@evil.example", "https://a b", "https://a\nheader = \"x\"", "https://a\"", "https://a/v1?x=1", "https://a/#", "ftp://a", "api.openai.com/v1", "https://", "http://localhost:11434x/v1", "http://localhost:", "http://[::1", ""] {
+        assert (try check_address("Ada", bad)) is .Err(_)
+    }
+}
+
+test "a pasted request address is trimmed back to its start" {
+    assert tidy_base(.OpenAi, " https://a/v1/chat/completions/ ") == "https://a/v1"
+    assert tidy_base(.OpenAi, "https://a/v1/") == "https://a/v1"
+    assert tidy_base(.Anthropic, "https://a/v1/messages") == "https://a"
+    assert tidy_base(.Anthropic, "https://a/v1") == "https://a"
+    assert tidy_base(.Anthropic, "") == "https://api.anthropic.com"
+}
+
+test "keys that could add a header are refused without showing them" {
+    for bad in ["abc\r\nX-Evil: 1", "abc\n", "a\tb", "a b", "a\u{0}b", "abcé"] {
+        let said = try server(test_settings("openai", "https://a/v1"), bad)
+        assert said is .Err(e) && e.message.contains("API key") && !e.message.contains(bad)
+    }
+}
+
+test "a missing key names what is missing and how to add it" {
+    let m = no_key("OpenAI", "OPENAI_API_KEY").message
+    assert m.contains("OpenAI") && m.contains("OPENAI_API_KEY") && m.contains("Add one")
+}
+
+test "the time limit has a default and an end" {
+    let s = test_settings("openai", "https://a/v1")
+    s.timeout_s = 0
+    assert server(s, "")?.seconds == 240
+    s.timeout_s = std.u64.MAX
+    assert server(s, "")?.seconds == 3600
+}
+
+test "settings of an unknown kind are refused" {
+    assert (try server(test_settings("telnet", "https://a"), "")) is .Err(_)
+}
+
+// Replies
+
+test "the status is read from the last line" {
+    let r = split_reply("{\"a\":\n1}\n200") ?? fail NotFound {}
+    assert r.status == 200 && r.body == "{\"a\":\n1}"
+    let empty = split_reply("\n401\r\n") ?? fail NotFound {}
+    assert empty.status == 401 && empty.body == ""
+    assert split_reply("") is .None && split_reply("no status") is .None
+}
+
+/// What `judge` says about a reply to the first, strictest question.
+priv fn first_judged(s: Server, status: u64, body: str) -> Next fails { veinboard.AiError } {
+    judge(s, Turn { format: .Schema, retried: false }, Reply { status, body: body.clone() })?
+}
+
+priv fn answer_of(s: Server, body: str) -> str fails { veinboard.AiError } {
+    match move first_judged(s, 200, body)? {
+        .Answer(text) => text
+        .Again { .. } => "asked again"
+    }
+}
+
+/// The sentence shown when a reply marked 200 is no use.
+priv fn complaint(s: Server, body: str) -> str {
+    if (try answer_of(s, body)) is .Err(e) { e.message.clone() } else { "" }
+}
+
+test "an OpenAI answer is read" {
+    let body = r#"{"id":"chatcmpl-B9MBs8CjcvOU2jLn4n570S5qMJKcT","object":"chat.completion","created":1741569952,"model":"gpt-5.4","choices":[{"index":0,"message":{"role":"assistant","content":"{\"title\":\"Say \\\"hi\\\" 😀\\n\"}","refusal":null,"annotations":[]},"logprobs":null,"finish_reason":"stop"}],"usage":{"prompt_tokens":19,"completion_tokens":10,"total_tokens":29},"service_tier":"default"}"#
+    assert answer_of(test_openai()?, body)? == "{\"title\":\"Say \\\"hi\\\" 😀\\n\"}"
+}
+
+test "an Ollama answer is read" {
+    let body = r#"{"id":"chatcmpl-971","object":"chat.completion","created":1741569952,"model":"llama3.2","system_fingerprint":"fp_ollama","choices":[{"index":0,"message":{"role":"assistant","content":"{}"},"finish_reason":"stop"}],"usage":{"prompt_tokens":26,"completion_tokens":2,"total_tokens":28}}"#
+    assert answer_of(test_local()?, body)? == "{}"
+}
+
+test "an answer in parts is joined, without the thinking" {
+    let body = r#"{"choices":[{"message":{"role":"assistant","content":[{"type":"thinking","thinking":[{"type":"text","text":"hmm"}]},{"type":"text","text":"{\"a\":"},{"type":"text","text":"1}"}]},"finish_reason":"stop"}]}"#
+    assert answer_of(test_openai()?, body)? == "{\"a\":1}"
+}
+
+test "OpenAI-style replies that are no answer are explained" {
+    let s = test_openai()?
+    assert complaint(s, r#"{"choices":[{"message":{"content":null,"refusal":"I'm sorry, I cannot assist with that request."},"finish_reason":"stop"}]}"#).contains("declined")
+    assert complaint(s, r#"{"choices":[{"message":{"content":""},"finish_reason":"content_filter"}]}"#).contains("declined")
+    assert complaint(s, r#"{"choices":[{"message":{"content":"{\"a\""},"finish_reason":"length"}]}"#).contains("ran out of room")
+    assert complaint(s, r#"{"choices":[{"message":{"content":" "},"finish_reason":"stop"}]}"#).contains("empty")
+    assert complaint(s, r#"{"choices":[]}"#).contains("empty")
+    assert complaint(s, "<!DOCTYPE html><title>Sign in</title>").contains("can't read")
+    assert complaint(s, "{}").contains("can't read")
+    assert complaint(s, "[1]").contains("can't read")
+}
+
+test "an Anthropic answer is read from its text blocks" {
+    let body = r#"{"id":"msg_01XFDUDYJgAACzvnptvVoYEL","type":"message","role":"assistant","model":"claude-opus-5-6","content":[{"type":"thinking","thinking":"","signature":"EqQBCg"},{"type":"text","text":"{\"title\":"},{"type":"text","text":"\"T\"}"}],"stop_reason":"end_turn","stop_sequence":null,"stop_details":null,"usage":{"input_tokens":100,"output_tokens":50}}"#
+    assert answer_of(test_anthropic()?, body)? == "{\"title\":\"T\"}"
+}
+
+test "Anthropic's reasons for stopping are explained" {
+    let s = test_anthropic()?
+    assert complaint(s, r#"{"content":[],"stop_reason":"refusal","stop_details":{"type":"refusal","category":"cyber","explanation":"x"}}"#).contains("declined")
+    assert complaint(s, r#"{"content":[{"type":"text","text":"{\"a"}],"stop_reason":"max_tokens"}"#).contains("ran out of room")
+    assert complaint(s, r#"{"content":[{"type":"text","text":"{\"a"}],"stop_reason":"model_context_window_exceeded"}"#).contains("too much")
+    assert complaint(s, r#"{"content":[{"type":"thinking","thinking":"x"}],"stop_reason":"end_turn"}"#).contains("empty")
+}
+
+test "an answer that missed its schema is asked for once more, then explained" {
+    let s = test_anthropic()?
+    let reply = Reply { status: 200, body: r#"{"content":[],"stop_reason":"schema_enforcement_failed","stop_details":null}"# }
+    assert judge(s, Turn { format: .Schema, retried: false }, reply)? is .Again { next, wait } && next == Turn { format: .Schema, retried: true } && !wait
+    assert (try judge(s, Turn { format: .Schema, retried: true }, reply)) is .Err(e) && e.message.contains("right form")
+}
+
+// Asking again
+
+test "a server that doesn't know the schema is asked in looser ways, in order" {
+    let s = test_openai()?
+    let openai = Reply { status: 400, body: r#"{"error":{"message":"Invalid schema for response_format 'reply': In context=(), 'additionalProperties' is required to be supplied and to be false.","type":"invalid_request_error","param":"response_format","code":"invalid_json_schema"}}"# }
+    let studio = Reply { status: 400, body: r#"{"error":"'response_format.type' must be 'json_schema' or 'text'"}"# }
+    let vllm = Reply { status: 422, body: r#"{"detail":[{"type":"extra_forbidden","loc":["body","response_format"],"msg":"Extra inputs are not permitted"}]}"# }
+    let first = Turn { format: .Schema, retried: false }
+    assert judge(s, first, openai)? is .Again { next, wait } && next.format is .Object && !wait
+    assert judge(s, Turn { format: .Object, retried: false }, studio)? is .Again { next, .. } && next.format is .Plain
+    assert judge(s, first, vllm)? is .Again { .. }
+    assert (try judge(s, Turn { format: .Plain, retried: false }, studio)) is .Err(_)
+}
+
+test "Anthropic refusing a schema is asked without one" {
+    let body = r#"{"type":"error","error":{"type":"invalid_request_error","message":"output_config.format.schema: For 'object' type, 'additionalProperties' must be explicitly set to false"},"request_id":"req_011CSHoEeqs5C35K2UUqR7Fy"}"#
+    assert first_judged(test_anthropic()?, 400, body)? is .Again { next, .. } && next.format is .Plain
+}
+
+test "an overloaded server is asked once more after a wait" {
+    let s = test_anthropic()?
+    let reply = Reply { status: 529, body: r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"},"request_id":"req_1"}"# }
+    assert judge(s, Turn { format: .Object, retried: false }, reply)? is .Again { next, wait } && next == Turn { format: .Object, retried: true } && wait
+    assert (try judge(s, Turn { format: .Object, retried: true }, reply)) is .Err(e) && e.message.contains("having trouble")
+}
+
+test "a failure inside a reply marked 200 counts as a failure" {
+    let s = test_openai()?
+    assert complaint(s, r#"{"error":{"code":402,"message":"Insufficient credits"}}"#).contains("out of credit")
+    assert first_judged(s, 200, r#"{"error":{"code":502,"message":"Provider returned error"}}"#)? is .Again { .. }
+    assert answer_of(s, r#"{"error":null,"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}"#)? == "ok"
+}
+
+// Trouble in words
+
+test "a refused key is explained without repeating it" {
+    let m = message_of(401, r#"{"error":{"message":"Incorrect API key provided: sk-secre**********7890. You can find your API key at https://platform.openai.com/account/api-keys.","type":"invalid_request_error","param":null,"code":"invalid_api_key"}}"#)?
+    assert m.contains("didn't accept the API key") && !m.contains("sk-")
+    // Gemini answers 400 for this, inside a list.
+    assert message_of(400, r#"[{"error":{"code":400,"message":"API key not valid. Please pass a valid API key.","status":"INVALID_ARGUMENT"}}]"#)?.contains("didn't accept the API key")
+    assert trouble(test_local()?, 401, "").message.contains("needs an API key")
+}
+
+test "being out of credit is told apart from asking too often" {
+    let credit = "out of credit"
+    assert message_of(429, r#"{"error":{"message":"You exceeded your current quota, please check your plan and billing details.","type":"insufficient_quota","param":null,"code":"insufficient_quota"}}"#)?.contains(credit)
+    assert message_of(400, r#"{"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API."}}"#)?.contains(credit)
+    assert message_of(429, r#"{"type":"error","error":{"type":"rate_limit_error","message":"You have reached your API usage limits: ...","details":{"error_code":"enforced_spend_limit_reached"}},"request_id":"req_1"}"#)?.contains(credit)
+    assert message_of(402, r#"{"error":{"message":"Insufficient credits","code":402}}"#)?.contains(credit)
+    let often = message_of(429, r#"{"error":{"message":"Rate limit reached for requests. Please try again in 20s.","type":"requests","param":null,"code":"rate_limit_exceeded"}}"#)?
+    assert often.contains("too many requests") && often.contains("try again in 20s")
+}
+
+test "a model that isn't there is named" {
+    for body in [r#"{"error":{"message":"The model `m1` does not exist or you do not have access to it.","type":"invalid_request_error","param":null,"code":"model_not_found"}}"#, r#"{"type":"error","error":{"type":"not_found_error","message":"model: m1"}}"#, r#"{"error":{"message":"model \"m1\" not found, try pulling it first","type":"api_error","param":null,"code":null}}"#] {
+        assert message_of(404, body)?.contains("“m1”")
+    }
+    assert message_of(400, r#"{"error":{"message":"m1 is not a valid model ID","code":400}}"#)?.contains("“m1”")
+}
+
+test "a wrong address is told apart from a wrong model" {
+    assert message_of(404, "404 page not found")?.contains("web address")
+    assert message_of(301, "")?.contains("web address")
+}
+
+test "a question that is too long is explained" {
+    assert message_of(400, r#"{"error":{"message":"This model's maximum context length is 128000 tokens.","type":"invalid_request_error","param":"messages","code":"context_length_exceeded"}}"#)?.contains("too much")
+    assert message_of(400, r#"{"error":{"code":400,"message":"the request exceeds the available context size, try increasing it","type":"exceed_context_size_error"}}"#)?.contains("too much")
+    assert message_of(413, "")?.contains("too much")
+}
+
+test "a server's own words are kept only when short, and never hold a key" {
+    let s = test_openai()?
+    assert with_words(s, "No.", "Server\nis   down").message == "No. It said: “Server is   down”"
+    assert with_words(s, "No.", std.text.repeat("long ", 60)).message == "No."
+    assert with_words(s, "No.", "").message == "No."
+    assert with_words(s, "No.", "bad sk-secret-1234567890!").message == "No. It said: “bad (key removed)!”"
+}
+
+test "anything that looks like a key is taken out" {
+    for key in ["sk-ant-api03-AbCdEf_123-xyz", "AIzaSyD-1234567890abcdefghijklmnopqrstu", "gsk_abcdefgh12345678", "0123456789abcdef0123456789abcdef", "sk-ab********wxyz"] {
+        assert without_keys("key=$key.", "") == "key=(key removed)."
+    }
+    let fine = "claude-haiku-4-5-20251001 took a risk-free task at 10:30, “naïve” 😀"
+    assert without_keys(fine, "") == fine
+}
+
+test "curl's own failures are explained" {
+    let here = test_local()?
+    let away = test_openai()?
+    assert curl_trouble(here, 7, "curl: (7) Failed to connect to localhost:11434", 240).message == "Ada isn't running. Start it, then try again."
+    assert curl_trouble(away, 6, "curl: (6) Could not resolve host", 240).message.contains("internet connection")
+    assert curl_trouble(away, 28, "curl: (28) Connection timed out after 10002 milliseconds", 240).message.contains("Can't reach")
+    assert curl_trouble(away, 28, "curl: (28) Operation timed out after 240001 milliseconds with 0 bytes received", 240).message.contains("4 minutes")
+    assert curl_trouble(away, 60, "", 240).message.contains("protected connection")
+    assert curl_trouble(away, 99, "", 240).message.contains("99")
+}
+
+// Picking a model
+
+priv fn picked(body: str) -> str {
+    match try test_local() {
+        .Ok(s) => match try pick_model(s, Reply { status: 200, body: body.clone() }) { .Ok(id) => id.clone(), .Err(e) => e.message.clone() }
+        .Err(e) => e.message.clone()
+    }
+}
+
+test "the only model is used, ignoring ones that can't answer" {
+    assert picked(r#"{"object":"list","data":[{"id":"llama3.2:latest","object":"model","created":1741569952,"owned_by":"library"}]}"#) == "llama3.2:latest"
+    assert picked(r#"{"data":[{"id":"text-embedding-nomic-embed-text-v1.5"},{"id":"qwen3-8b"}],"object":"list"}"#) == "qwen3-8b"
+}
+
+test "several models are listed, five at most" {
+    let m = picked(r#"{"data":[{"id":"a"},{"id":"b"},{"id":"c"},{"id":"d"},{"id":"e"},{"id":"f"},{"id":"g"}]}"#)
+    assert m == "Choose a model for Ada in the AI settings, then try again. It has a, b, c, d, e and 2 more."
+}
+
+test "no models, or no list of them, says what to do" {
+    assert picked(r#"{"object":"list","data":null}"#).contains("no models yet")
+    let s = test_local()?
+    assert (try pick_model(s, Reply { status: 404, body: "" })) is .Err(e) && e.message.contains("Choose a model")
+    assert (try pick_model(s, Reply { status: 401, body: "" })) is .Err(e) && e.message.contains("needs an API key")
+}

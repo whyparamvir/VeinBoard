@@ -1,0 +1,124 @@
+namespace veinboard.run
+
+/// Puts a file at `path`, making its folder first.
+priv fn place(folder: str, name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(folder)?
+    std.sys.write_text("$folder/$name", "")?
+}
+
+test "cmd quoting refuses what cmd.exe would act on" {
+    assert (cmd_quote("--print") ?? "") == "\"--print\""
+    assert (cmd_quote("") ?? "") == "\"\""
+    assert (cmd_quote("C:\\Program Files (x86)\\a b") ?? "") == "\"C:\\Program Files (x86)\\a b\""
+    for bad in ["a & del b", "%PATH%", "!x!", "a\"b", "a|b", "a>b", "a<b", "a^b", "a\nb", "a\rb"] {
+        assert cmd_quote(bad) is .None
+    }
+}
+
+test "cmd quoting keeps a last backslash from swallowing the quote" {
+    assert (cmd_quote("C:\\a\\") ?? "") == "\"C:\\a\\\\\""
+    assert (cmd_quote("a\\\\") ?? "") == "\"a\\\\\\\\\""
+}
+
+test "finding a tool on Windows prefers a real program, then an npm one, in PATH order" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        place("C:\\npm", "claude")?
+        place("C:\\npm", "claude.cmd")?
+        place("D:\\bin", "claude.exe")?
+        std.sys.Env.Test.set("PATH", "\"C:\\npm\";D:\\bin\\")
+        assert (find_windows("claude") ?? "") == "C:\\npm\\claude.cmd"
+        std.sys.Env.Test.set("PATH", "D:\\bin\\;C:\\npm")
+        assert (find_windows("claude") ?? "") == "D:\\bin\\claude.exe"
+        assert (find_windows("claude.cmd") ?? "") == "C:\\npm\\claude.cmd"
+        assert find_windows("codex") is .None
+        assert find_windows("") is .None
+    }
+}
+
+test "finding a tool on Windows never looks in the current folder" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        place(".", "claude.cmd")?
+        place("tools", "claude.cmd")?
+        std.sys.Env.Test.set("PATH", ";.;tools;C:tools")
+        assert find_windows("claude") is .None
+    }
+}
+
+test "a tool given by its path is found with or without its ending" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        place("C:/my tools", "ask.cmd")?
+        assert (find_windows("C:/my tools/ask") ?? "") == "C:/my tools/ask.cmd"
+        assert (find_windows("C:/my tools/ask.cmd") ?? "") == "C:/my tools/ask.cmd"
+        assert find_windows("C:/my tools/other") is .None
+    }
+}
+
+test "a child's environment drops hidden names and replaces repeated ones" {
+    let vars: Vec<(str, str)> = [("PATH", "x"), ("CLAUDECODE", "1"), ("CLAUDE_CODE_SESSION_ID", "s"), ("CLAUDE", "keep"), ("", "C:=C:\\"), ("Key", "old")]
+    let hide: Vec<str> = ["CLAUDECODE", "CLAUDE_CODE_*"]
+    assert child_env(vars, ["KEY=new=1"], hide, true) == ["PATH=x", "CLAUDE=keep", "KEY=new=1"]
+    assert child_env(vars, ["KEY=new"], hide, false) == ["PATH=x", "CLAUDE=keep", "Key=old", "KEY=new"]
+}
+
+// The tests below start real programs, so they need `blood test` with a compiler installed.
+
+@target(os: "windows")
+test "native: a program gets all of a large input and its answer comes back" {
+    provide { std.sys.Host } {
+        let line = "0123456789012345678901234567890123456789012345678\n"
+        let input = ""
+        for _ in 0..21000 { input.push(line) }
+        let r = program(["findstr", "/R", "/C:^"], input, "", 30)?
+        assert r.code == 0 && !r.timed_out
+        assert r.out.replace("\r", "").len() == input.len()
+    }
+}
+
+@target(os: "windows")
+test "native: a program that ignores its input still answers" {
+    provide { std.sys.Host } {
+        let input = ""
+        for _ in 0..30000 { input.push("0123456789012345678901234567890123456789") }
+        assert program(["whoami"], input, "", 30)?.code == 0
+    }
+}
+
+@target(os: "windows")
+test "native: the time limit ends a program and what it started" {
+    provide { std.sys.Host } {
+        let start = std.sys.Clock.now()
+        let r = program(["cmd", "/d", "/c", "ping -n 30 127.0.0.1"], "", "", 1)?
+        assert r.timed_out
+        assert std.sys.Clock.now() - start < 6_000_000_000
+    }
+}
+
+priv fn run_script(script: str, folder: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(script, "@echo off\r\nchcp 65001 >nul\r\necho %1 %2 %3\r\n")?
+    program([script.clone(), "日本 é", "", "last"], "", folder, 30)?.out.trim()
+}
+
+@target(os: "windows")
+test "native: a script in a folder with spaces gets its arguments whole" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("blood board é")?
+        let said = try run_script("${dir.path()}/say it.cmd", dir.path())
+        std.r#test.TempDir.close(move dir)?
+        assert (said.ok() ?? "failed") == "\"日本 é\" \"\" \"last\""
+    }
+}
+
+test "native: a missing program is a plain not found" {
+    provide { std.sys.Host } {
+        let missing = try { program(["no-such-tool-for-veinboard"], "", "", 5)?.code == 999 } catch { std.sys.IoError { path: _, kind } => kind is .NotFound }
+        assert missing
+    }
+}
+
+@target(os: "linux")
+test "native: the time limit ends a program on Linux" {
+    provide { std.sys.Host } {
+        assert program(["cat"], "hello", "", 10)?.out == "hello"
+        assert program(["sh", "-c", "sleep 30 & sleep 30"], "", "", 1)?.timed_out
+    }
+}

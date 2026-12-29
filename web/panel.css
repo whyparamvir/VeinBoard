@@ -1,0 +1,122 @@
+/* The side panel, the microphone and the "Choose your AI" screen. Colours come from base.css. */
+
+/* The page's layout, at no specificity, so anything board.css says about it wins. */
+:where(#board-screen) { display: grid; grid-template-columns: minmax(640px, 1fr) minmax(290px, 340px); gap: 40px; padding: 4px 24px 48px; max-width: 1240px; margin: 0 auto; align-items: start; }
+
+#panel { position: sticky; top: 10px; max-height: calc(100vh - 20px); overflow-y: auto; padding: 4px; margin: -4px; min-width: 0; }
+#panel h2 { color: var(--ash); font-size: 14px; letter-spacing: .04em; margin-bottom: 8px; }
+#panel p { margin: 0; }
+#panel ul { margin: 8px 0 0; padding-left: 18px; }
+#panel li { margin-bottom: 6px; overflow-wrap: anywhere; }
+#panel .title { font-size: 19px; font-weight: 600; line-height: 1.3; overflow-wrap: anywhere; }
+#panel .say { scroll-margin-top: 64px; }
+#panel .say:focus { outline: none; }
+#panel .small, #panel .told, #screen .small { font-size: 13px; }
+#panel p:empty { display: none; }
+#panel .told { margin-top: 8px; }
+#panel .told.bad, #screen .bad { border-left: 2px solid var(--bone); padding-left: 10px; }
+
+.link { font-size: 13px; color: var(--ash); text-decoration: underline; text-underline-offset: 3px; padding: 4px 0; }
+.link:hover { color: var(--bone); }
+
+.verdict { display: flex; gap: 10px; margin: 16px 0 6px; }
+.verdict button { flex: 1; text-align: center; padding: 9px; border: 1px solid var(--ash); border-radius: 4px; font-weight: 600; }
+.verdict button:hover { border-color: var(--bone); }
+.verdict button[aria-pressed=true] { background: var(--bone); border-color: var(--bone); color: var(--ground); }
+.verdict .wrong[aria-pressed=true] { background: var(--blood); border-color: var(--blood); color: #fff; }
+.verdict button[aria-pressed=mixed] { border-color: var(--bone); border-style: dashed; }
+
+.write { margin-top: 14px; }
+.write > label { font-size: 13px; }
+.write .line { display: flex; gap: 8px; margin-top: 4px; }
+.write .main-button { margin-top: 12px; }
+.write .main-button[aria-disabled=true] { opacity: .6; cursor: default; }
+
+/* The words that may still change are underlined by a copy of the text, laid exactly over the box. */
+.voice-field { position: relative; flex: 1; min-width: 0; }
+.voice-field textarea { min-height: 78px; resize: none; overflow: hidden; }
+.voice-shade { position: absolute; inset: 0; padding: 8px 10px; border: 1px solid transparent; white-space: pre-wrap; overflow-wrap: break-word; overflow: hidden; color: transparent; pointer-events: none; }
+.voice-shade mark { background: none; color: transparent; text-decoration: underline dotted var(--bone) 2px; text-underline-offset: 4px; }
+.voice-field.on textarea { border-color: var(--bone); }
+.voice-button { flex: 0 0 64px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; border: 1px solid var(--ash); border-radius: 4px; font-size: 13px; font-weight: 600; }
+.voice-button:hover { border-color: var(--bone); }
+.voice-button svg { width: 18px; height: 24px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; }
+.voice-button.on { background: var(--bone); border-color: var(--bone); color: var(--ground); }
+.voice-button.on svg path { fill: currentColor; }
+#panel .voice-status { font-size: 13px; margin-top: 6px; }
+.voice-field.on ~ .voice-button.on { animation: listening 1.6s ease-in-out infinite; }
+@keyframes listening { 50% { box-shadow: 0 0 0 4px var(--hair); } }
+@media (prefers-reduced-motion: reduce) { .voice-field.on ~ .voice-button.on { animation: none; } }
+.voice-ask { margin-top: 8px; padding: 10px 12px 12px; border: 1px solid var(--ash); border-radius: 4px; background: var(--slab); font-size: 14px; }
+.voice-ask .row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+#panel .voice-ask button { margin: 0; padding: 6px 12px; }
+.voice-language { display: flex; flex-wrap: wrap; gap: 0 14px; align-items: baseline; font-size: 13px; margin-top: 4px; }
+.voice-language select { max-width: 200px; background: var(--ground); border: 0; border-bottom: 1px solid var(--hair); padding: 2px 0; color: var(--bone); }
+.voice-language button { color: var(--ash); text-decoration: underline; text-underline-offset: 3px; }
+
+.saved { margin-top: 26px; }
+#panel .saved ul { list-style: none; padding: 0; margin: 0 0 14px; }
+#panel .saved li { padding: 8px 0 4px; margin: 0; border-top: 1px solid var(--hair); }
+.saved .words { white-space: pre-wrap; }
+.saved .gone { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+#panel label textarea { margin-top: 6px; }
+
+/* ---- The coding agent ---- */
+.saved li.done .words { color: var(--ash); }
+.saved .answer { border-left: 2px solid var(--blood); padding-left: 10px; margin-top: 8px !important; font-size: 14px; white-space: pre-wrap; }
+.saved .answer.mine { border-color: var(--hair); }
+.saved li > .link { margin-right: 14px; }
+.reply { margin-top: 8px; }
+.reply .field { width: 100%; margin-top: 4px; }
+#panel .acts { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-top: 10px; }
+#panel .acts:empty { display: none; }
+.agent { margin-top: 22px; padding-top: 14px; border-top: 1px solid var(--hair); }
+.agent .lead { font-weight: 600; font-size: 16px; }
+.agent .told { white-space: pre-wrap; overflow-wrap: anywhere; }
+#screen .told { white-space: pre-wrap; }
+
+.jump { position: fixed; z-index: 5; left: 0; right: 0; bottom: 0; display: flex; gap: 14px; align-items: baseline; justify-content: space-between; padding: 12px 16px; background: var(--slab); border-top: 1px solid var(--ash); }
+.jump b { font-weight: 600; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.jump span { flex: none; font-size: 13px; color: var(--ash); text-decoration: underline; text-underline-offset: 3px; }
+
+/* ---- Choose your AI ---- */
+#screen { max-width: 760px; margin: 0 auto; padding: 4px 24px 64px; }
+#screen h2 { font-size: 34px; color: var(--blood); margin-top: 4px; }
+#screen h2:focus { outline: none; }
+#screen h3 { font-size: 14px; letter-spacing: .04em; color: var(--ash); margin: 30px 0 0; }
+#screen p { margin: 6px 0 0; }
+#screen .intro { color: var(--ash); font-size: 16px; }
+#screen ul { list-style: none; margin: 10px 0 0; padding: 0; display: grid; gap: 10px; }
+#screen li { border: 1px solid var(--hair); border-radius: 4px; background: var(--slab); }
+#screen li:hover { border-color: var(--ash); }
+#screen li.open { border-color: var(--bone); }
+.choice { width: 100%; display: grid; grid-template-columns: 1fr auto; gap: 0 16px; padding: 10px 16px 11px; }
+.choice b { font-size: 16px; font-weight: 600; }
+.choice small { grid-column: 1 / -1; font-size: 13px; color: var(--ash); }
+.choice .tag { font-size: 13px; color: var(--ash); padding-top: 2px; }
+.choice .tag.now { color: var(--bone); font-weight: 600; }
+.setup { padding: 2px 16px 16px; }
+.setup label, .setup legend { display: block; font-weight: 600; font-size: 14px; margin-top: 14px; padding: 0; }
+.setup .field { margin-top: 4px; font-weight: 400; }
+.setup .field[aria-invalid=true] { border-color: var(--bone); }
+.setup fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
+.setup .pick { display: flex; gap: 8px; align-items: baseline; font-weight: 400; font-size: 15px; margin-top: 8px; }
+.setup .pick input { accent-color: var(--bone); }
+.setup .next { border-left: 2px solid var(--ash); padding-left: 10px; margin-top: 8px; }
+.setup .row { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 16px; }
+.setup [aria-disabled=true] { opacity: .6; cursor: default; }
+.setup > div + div { margin-top: 16px; }
+.setup .result:not(:empty) { margin-top: 14px; }
+.setup .result p { overflow-wrap: anywhere; }
+.setup details { margin-top: 14px; }
+.setup summary { width: fit-content; font-size: 14px; color: var(--ash); cursor: pointer; }
+.setup summary:hover, .setup a:hover { color: var(--bone); }
+.setup a { color: inherit; text-underline-offset: 3px; }
+.choice small:empty { display: none; }
+.setup code, .setup pre, .choice code { font: 13px/1.5 ui-monospace, Consolas, monospace; overflow-wrap: anywhere; }
+.setup pre { margin: 6px 0 0; padding: 10px 12px; border: 1px solid var(--hair); border-radius: 4px; background: var(--ground); white-space: pre-wrap; }
+.setup .args { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; font-size: 13px; color: var(--ash); align-items: baseline; }
+.setup .args code { border: 1px solid var(--hair); border-radius: 3px; padding: 0 6px; color: var(--bone); white-space: pre-wrap; }
+
+@media (max-width: 1040px) { :where(#board-screen) { grid-template-columns: minmax(0, 1fr); } #panel { position: static; max-height: none; overflow: visible; } }
+@media (max-width: 700px) { :where(#board-screen) { padding: 4px 14px 32px; } #screen { padding: 4px 14px 48px; } #screen h2 { font-size: 28px; } }

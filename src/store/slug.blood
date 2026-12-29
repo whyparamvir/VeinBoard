@@ -1,0 +1,39 @@
+/// File names for parts.
+namespace veinboard.store
+
+/// Longest readable piece of a file name. With the code after it a name stays under 90 characters,
+/// which leaves room for the folder within Windows' 260.
+priv const READABLE: u64 = 48
+
+/// A file name, without its ending, for the part `part`. Two different ids never get the same name,
+/// even where "Load" and "load" are the same file: an id that isn't already a safe lower-case name
+/// gets a "-" and a code made from the exact id, and a name without a code never holds a "-".
+pub fn slug(part: str) -> str {
+    let words = readable(part)
+    if part == words && !part.contains("-") && !is_device(words) { return words }
+    let code = std.enc.hex_32(std.hash.blake3(part))
+    let start = if is_device(words) { "_" } else { "" }
+    "$start$words-${code[0..32]}"
+}
+
+/// `part` in lower case, with "-" for anything unsafe in a file name. Only the end of a long id is
+/// kept, since that is where the function's own name is.
+priv fn readable(part: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(std.text.ascii_lower_str(part)) {
+        out.push_byte(if std.text.is_ascii_alnum(b) || b == '_' || b == '.' { b } else { '-' })
+    }
+    // Every byte is ASCII now, so this can't fail and no cut lands inside a letter.
+    let safe = out.to_str() ?? ""
+    let from = if safe.len() > READABLE { safe.len() - READABLE } else { 0 }
+    let words = std.text.trim_matches(safe[from..].clone(), ".-")
+    if words.is_empty() { "part" } else { words }
+}
+
+/// Whether Windows would open a device instead of a file. It looks only at the name before the
+/// first dot.
+priv fn is_device(name: str) -> bool {
+    let first = name.split(".")[0].clone()
+    if first == "con" || first == "prn" || first == "aux" || first == "nul" { return true }
+    first.len() == 4 && (first.starts_with("com") || first.starts_with("lpt")) && std.text.is_ascii_digit(first.byte(3))
+}

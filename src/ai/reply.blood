@@ -1,0 +1,251 @@
+/// What a command-line tool printed, turned into its answer or into a sentence a person can act on.
+///
+/// A tool's own error text only picks the sentence. It is never shown, because it can repeat the
+/// question or a key.
+namespace veinboard.ai
+
+/// What a tool printed, sorted into its answer and what it says went wrong.
+@derive(Eq, std.Show)
+priv struct Said {
+    answer: str
+    problem: str
+}
+
+/// The one JSON object Claude Code prints.
+@derive(std.Json)
+priv struct ClaudeReply {
+    @std.Json(default: true) result: Option<str>
+    @std.Json(default: true) is_error: bool
+    @std.Json(default: true) subtype: Option<str>
+}
+
+/// The one JSON object Gemini CLI prints.
+@derive(std.Json)
+priv struct GeminiReply { @std.Json(default: true) response: Option<str>, @std.Json(default: true) error: Option<ToolError> }
+
+@derive(std.Json)
+priv struct ToolError { @std.Json(default: true) message: Option<str>, @std.Json(default: true) data: Option<ToolErrorData> }
+
+@derive(std.Json)
+priv struct ToolErrorData { @std.Json(default: true) message: Option<str> }
+
+/// One line of what Codex or OpenCode prints: each is a JSON object about one event.
+@derive(std.Json)
+priv struct ToolEvent {
+    @std.Json(default: true, rename: "type") kind: str
+    @std.Json(default: true) message: Option<str>
+    @std.Json(default: true) error: Option<ToolError>
+    /// Codex: what was finished.
+    @std.Json(default: true) item: Option<ToolText>
+    /// OpenCode: a piece of the answer.
+    @std.Json(default: true) part: Option<ToolText>
+}
+
+@derive(std.Json)
+priv struct ToolText {
+    @std.Json(default: true) id: Option<str>
+    @std.Json(default: true, rename: "type") kind: Option<str>
+    @std.Json(default: true) text: Option<str>
+}
+
+/// The answer in what a tool printed. `input` is what it was asked.
+priv fn reply(settings: veinboard.Settings, ran: veinboard.run.Ran, input: str) -> str fails { veinboard.AiError } {
+    if ran.timed_out { fail too_slow(settings) }
+    let said = match settings.preset {
+        "claude" => from_claude(ran),
+        "codex" => from_codex(ran),
+        "gemini" => from_gemini(ran),
+        "opencode" => from_opencode(ran),
+        _ => from_text(ran),
+    }
+    if !said.problem.is_empty() { fail explained(settings, without(said.problem, input)) }
+    if said.answer.trim().is_empty() {
+        fail veinboard.AiError { message: "${shown(settings)} gave an empty answer. Try again, or pick another model or AI." }
+    }
+    said.answer.trim()
+}
+
+priv fn from_claude(ran: veinboard.run.Ran) -> Said {
+    let r = std.json.decode<ClaudeReply>(json_part(ran.out)) catch { std.json.Bad => return failed(ran) }
+    let text = text_of(r.result)
+    if r.is_error { return Said { answer: "", problem: or_unknown(text) } }
+    if text.is_empty() && (r.subtype ?? "success") != "success" { return Said { answer: "", problem: text_of(r.subtype) } }
+    Said { answer: text, problem: "" }
+}
+
+/// Codex's answer is its last message. It also reports problems it got over, such as a dropped
+/// connection, so those only count when no answer followed.
+priv fn from_codex(ran: veinboard.run.Ran) -> Said {
+    let answer = ""
+    let problem = ""
+    let stopped = false
+    let events = events_in(ran.out)
+    for e in events {
+        match e.kind {
+            "item.completed" => {
+                if e.item is .Some(i) && text_of(i.kind) == "agent_message" { answer = text_of(i.text) }
+            },
+            "error" => { problem = or_unknown(text_of(e.message)) },
+            "turn.failed" => {
+                stopped = true
+                problem = or_unknown(message_of(e.error))
+            },
+            _ => {},
+        }
+    }
+    if events.len() == 0 { return failed(ran) }
+    if answer.is_empty() || stopped { Said { answer: "", problem } } else { Said { answer, problem: "" } }
+}
+
+priv fn from_gemini(ran: veinboard.run.Ran) -> Said {
+    // Errors go to either stream, depending on when they happen.
+    for text in [ran.out.clone(), ran.err.clone()] {
+        let r = std.json.decode<GeminiReply>(json_part(text)) catch { std.json.Bad => continue }
+        if r.error is .Some(_) { return Said { answer: "", problem: or_unknown(message_of(r.error)) } }
+        if r.response is .Some(answer) { return Said { answer: answer.clone(), problem: "" } }
+    }
+    failed(ran)
+}
+
+/// OpenCode prints its answer in pieces, and starts a new piece after each thing it looks up.
+priv fn from_opencode(ran: veinboard.run.Ran) -> Said {
+    let answer = ""
+    let last = ""
+    let events = events_in(ran.out)
+    for e in events {
+        if e.kind == "error" { return Said { answer: "", problem: or_unknown(message_of(e.error)) } }
+        if e.kind == "text" && e.part is .Some(p) {
+            let id = text_of(p.id)
+            if !answer.is_empty() && id != last { answer.push("\n") }
+            answer.push(text_of(p.text))
+            last = id
+        }
+    }
+    if events.len() == 0 { failed(ran) } else { Said { answer, problem: "" } }
+}
+
+/// For tools that print the answer and nothing else.
+priv fn from_text(ran: veinboard.run.Ran) -> Said {
+    if ran.code == 0 { Said { answer: ran.out.clone(), problem: "" } } else { failed(ran) }
+}
+
+/// A run without a reply in the expected form.
+priv fn failed(ran: veinboard.run.Ran) -> Said {
+    if ran.code == 0 && ran.out.trim().is_empty() && ran.err.trim().is_empty() { return Said { answer: "", problem: "" } }
+    Said { answer: "", problem: or_unknown("${ran.err}\n${ran.out}") }
+}
+
+priv fn text_of(t: Option<str>) -> str {
+    match t { .Some(s) => s.clone(), .None => "" }
+}
+
+priv fn or_unknown(text: str) -> str { if text.trim().is_empty() { "unknown" } else { text.clone() } }
+
+priv fn message_of(error: Option<ToolError>) -> str {
+    let .Some(e) = error else { return "" }
+    if e.message is .Some(m) { return m.clone() }
+    if e.data is .Some(d) && d.message is .Some(m) { return m.clone() }
+    ""
+}
+
+priv fn events_in(text: str) -> Vec<ToolEvent> {
+    let out: Vec<ToolEvent> = []
+    for line in text.lines() {
+        if !line.trim().starts_with("{") { continue }
+        out.push(std.json.decode<ToolEvent>(line.trim()) catch { std.json.Bad => continue })
+    }
+    out
+}
+
+/// From the first line that opens an object to the last closing brace, since tools print notices
+/// around their JSON.
+priv fn json_part(text: str) -> str {
+    let from = 0
+    for line in text.lines() {
+        if line.starts_with("{") { break }
+        from += line.len() + 1
+    }
+    let end = text.len()
+    while end > 0 && text.byte(end - 1) != '}' { end -= 1 }
+    if from < end && text.is_char_boundary(from) { text[from..end] } else { "" }
+}
+
+/// `text` without the question, whose own words could be mistaken for the tool's.
+priv fn without(text: str, input: str) -> str {
+    if input.trim().is_empty() { text.clone() } else { text.replace(input.trim(), "") }
+}
+
+/// The sentence for what a tool says went wrong.
+priv fn explained(settings: veinboard.Settings, problem: str) -> veinboard.AiError {
+    let who = shown(settings)
+    let low = std.text.ascii_lower_str(problem)
+    let message = if has(low, ["unknown option", "unknown argument", "unexpected argument", "unrecognized option", "unrecognized argument", "unknown flag"]) {
+        "$who didn't understand how VeinBoard asked it. Update $who to its newest version, then try again."
+    } else if has(low, ["usage limit", "rate limit", "rate_limit", "hit your limit", "limit reached", "session limit", "weekly limit", "quota", "too many requests", "credit balance", "out of credits", "insufficient credits", "billing"]) || has_number(low, "429") || has_number(low, "402") {
+        "Your plan's limit for $who is used up for now. Wait until it resets, or pick another AI."
+    } else if has(low, ["not logged in", "log in", "login", "sign in", "signed out", "authenticat", "unauthorized", "oauth", "api key", "access token", "credentials"]) || has_number(low, "401") {
+        "$who needs you to sign in again. To do that, ${sign_in(settings.preset)}, then try again."
+    } else if low.contains("model") && (has(low, ["not found", "not exist", "unknown model", "invalid model", "not supported", "not recognized", "not available", "no access"]) || has_number(low, "404")) {
+        if settings.model.is_empty() {
+            "$who can't use the model it is set to. Open the AI settings and type the name of a model your account can use."
+        } else {
+            "$who doesn't know the model you chose. Open the AI settings and check its name, or leave it empty for the usual one."
+        }
+    } else if has(low, ["too long", "context length", "context window", "maximum context", "too large"]) {
+        "This part is too long for the model $who uses. Pick a model that can read more, or open a smaller part."
+    } else if has(low, ["enotfound", "econnrefused", "econnreset", "etimedout", "fetch failed", "network", "resolve host", "unable to connect", "connection error", "connection refused", "error sending request"]) {
+        "$who couldn't reach its service. Check your internet connection, then try again."
+    } else if has(low, ["overloaded", "unavailable", "internal server error", "at capacity"]) || has_number(low, "529") || has_number(low, "503") || has_number(low, "500") {
+        "The service behind $who is having trouble. Wait a minute, then try again."
+    } else {
+        "$who stopped before it answered. Run it once in a terminal to see what it needs, then try again."
+    }
+    veinboard.AiError { message }
+}
+
+priv fn too_slow(settings: veinboard.Settings) -> veinboard.AiError {
+    let s = if settings.timeout_s == 0 { DEFAULT_SECONDS } else { settings.timeout_s }
+    let time = if s >= 120 { "${s / 60} minutes" } else if s == 1 { "1 second" } else { "$s seconds" }
+    veinboard.AiError { message: "${shown(settings)} was still working after $time, so VeinBoard stopped it. Try again, pick a faster model, or open a smaller part." }
+}
+
+/// The sentence for a tool that couldn't be started at all.
+priv fn not_started(settings: veinboard.Settings, kind: std.sys.IoKind) -> veinboard.AiError {
+    let who = shown(settings)
+    let message = match kind {
+        .NotFound => if settings.preset == "custom" {
+            "The program in your command isn't on this computer. Check how it is spelled, or give its full path."
+        } else {
+            "$who isn't installed on this computer. Open the AI settings to see how to install it, or pick another AI."
+        },
+        .Invalid => "The command for $who has a character that can't be passed on safely. Take out any quotes, percent signs and symbols such as & or |, then try again.",
+        .Denied | .NotPermitted => "This computer didn't allow VeinBoard to start $who. Check that you can run it yourself in a terminal.",
+        _ => "$who couldn't be started. Run it once in a terminal to see what it needs, then try again.",
+    }
+    veinboard.AiError { message }
+}
+
+/// The AI's name in a sentence.
+priv fn shown(settings: veinboard.Settings) -> str {
+    if settings.label.trim().is_empty() || looks_like_key(settings.label) { "Your AI" } else { settings.label.trim() }
+}
+
+priv fn has(text: str, any: Vec<str>) -> bool {
+    for a in any {
+        if text.contains(a) { return true }
+    }
+    false
+}
+
+/// Whether `text` has `number` standing on its own, not inside a longer number or an id.
+priv fn has_number(text: str, number: str) -> bool {
+    let at = 0
+    while (try text.find_from(number, at)).ok() is .Some(i) {
+        let end = i + number.len()
+        if !(i > 0 && in_word(text.byte(i - 1))) && !(end < text.len() && in_word(text.byte(end))) { return true }
+        at = end
+    }
+    false
+}
+
+priv fn in_word(b: u8) -> bool { b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b == '_' || b == '-' }

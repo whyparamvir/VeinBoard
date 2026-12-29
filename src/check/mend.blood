@@ -1,0 +1,56 @@
+/// Makes a chart that an AI got wrong safe to show, without hiding what is missing from it.
+namespace veinboard.check
+
+/// `chart` with every slip in its form repaired, and what is still wrong with it. Repairs only take
+/// things away or pull steps apart, so a gap in the explanation stays a gap and is still reported.
+pub fn mend(chart: veinboard.Chart, part: veinboard.Part) -> (veinboard.Chart, Vec<veinboard.Issue>) {
+    let out = chart.clone()
+    if is_blank(out.title) { out.title = "What happens here" }
+    give_ids(mut out)
+    let moved = false
+    for i in 0..out.steps.len() {
+        if !one_of(out.steps[i].kind, STEP_KINDS) { out.steps[i].kind = "step" }
+        if is_blank(out.steps[i].title) { out.steps[i].title = "This step has no description" }
+        let opens = out.steps[i].opens.clone()
+        if !has_func(part.funcs, opens) && !has_func(part.helpers, opens) { out.steps[i].opens = "" }
+        for k in 0..out.steps[i].notes.len() {
+            if !one_of(out.steps[i].notes[k].kind, NOTE_KINDS) { out.steps[i].notes[k].kind = "answer" }
+        }
+        if !out.steps[i].inside.is_empty() && !fits(out, i) {
+            out.steps[i].inside = ""
+            moved = true
+        }
+    }
+    let needs = needed(part)
+    let known: Set<str> = Set.new()
+    for n in needs { let _ = known.insert(n.ref.clone()) }
+    for i in 0..out.steps.len() {
+        out.steps[i].covers.retain { r => known.contains(r) || span(r, part, needs) is .Some(_) }
+    }
+    let left = veinboard.check.chart(out, part)
+    if moved { left.push(issue("shape", "Some steps may be shown in the wrong place.", "Give every step inside a \"repeat\" the id of that step in \"inside\".")) }
+    (out, left)
+}
+
+/// Whether step `at` is inside an earlier "repeat".
+priv fn fits(chart: veinboard.Chart, at: u64) -> bool {
+    for i in 0..at {
+        if chart.steps[i].id == chart.steps[at].inside { return chart.steps[i].kind == "repeat" }
+    }
+    false
+}
+
+/// Gives a step with a missing or repeated id one of its own. The first step with an id keeps it.
+priv fn give_ids(mut chart: veinboard.Chart) {
+    let taken: Set<str> = Set.new()
+    for s in chart.steps { let _ = taken.insert(s.id.clone()) }
+    let seen: Set<str> = Set.new()
+    let n: u64 = 1
+    for i in 0..chart.steps.len() {
+        if !is_blank(chart.steps[i].id) && seen.insert(chart.steps[i].id.clone()) { continue }
+        while taken.contains("s$n") { n += 1 }
+        chart.steps[i].id = "s$n"
+        let _ = taken.insert("s$n")
+        let _ = seen.insert("s$n")
+    }
+}

@@ -1,0 +1,154 @@
+{
+ "title": "Add up each person’s scores",
+ "gist": "Goes through the file one line at a time and keeps a running total for each person.",
+ "steps": [
+  {
+   "id": "s1",
+   "title": "Start with no totals",
+   "detail": "",
+   "kind": "step",
+   "inside": "",
+   "label": "",
+   "covers": [
+    "top3.totals:8"
+   ],
+   "notes": [],
+   "explain": [
+    "Nobody has a total until their name first appears."
+   ],
+   "opens": ""
+  },
+  {
+   "id": "s2",
+   "title": "Take the next line",
+   "detail": "Repeats until the file runs out",
+   "kind": "repeat",
+   "inside": "",
+   "label": "",
+   "covers": [
+    "top3.totals:9"
+   ],
+   "notes": [],
+   "explain": [
+    "Lines are taken in the order they appear."
+   ],
+   "opens": ""
+  },
+  {
+   "id": "s3",
+   "title": "Is the line blank?",
+   "detail": "",
+   "kind": "question",
+   "inside": "s2",
+   "label": "",
+   "covers": [
+    "top3.totals:10",
+    "top3.totals:11"
+   ],
+   "notes": [
+    {
+     "kind": "answer",
+     "text": "yes: skip it",
+     "about": []
+    }
+   ],
+   "explain": [
+    "Blank lines are ignored. A line with only spaces counts as blank."
+   ],
+   "opens": ""
+  },
+  {
+   "id": "s4",
+   "title": "Split it into a name and a score",
+   "detail": "At the first comma",
+   "kind": "step",
+   "inside": "s2",
+   "label": "no",
+   "covers": [
+    "top3.totals:12",
+    "top3.totals:14"
+   ],
+   "notes": [
+    {
+     "kind": "stops",
+     "text": "no comma: the whole program stops",
+     "about": [
+      "f1"
+     ]
+    }
+   ],
+   "explain": [
+    "Everything before the first comma is the name. Everything after it is the score.",
+    "Spaces around each are ignored."
+   ],
+   "opens": ""
+  },
+  {
+   "id": "s5",
+   "title": "Read the score as a whole number",
+   "detail": "Negative scores are allowed",
+   "kind": "step",
+   "inside": "s2",
+   "label": "",
+   "covers": [
+    "top3.totals:13"
+   ],
+   "notes": [
+    {
+     "kind": "stops",
+     "text": "not a whole number: the whole program stops",
+     "about": [
+      "f2"
+     ]
+    }
+   ],
+   "explain": [
+    "“12” and “-3” work. “12.5” and “twelve” don’t.",
+    "A number too big to store also stops the program."
+   ],
+   "opens": ""
+  },
+  {
+   "id": "s6",
+   "title": "Add it to that person’s total",
+   "detail": "New names start from zero",
+   "kind": "step",
+   "inside": "s2",
+   "label": "",
+   "covers": [
+    "top3.totals:15",
+    "top3.totals:16"
+   ],
+   "notes": [
+    {
+     "kind": "crashes",
+     "text": "total gets too big: crashes",
+     "about": [
+      "f3"
+     ]
+    }
+   ],
+   "explain": [
+    "Names must match exactly, so “Ann” and “ann” are two different people.",
+    "If a total grows too big to store, the program crashes."
+   ],
+   "opens": ""
+  },
+  {
+   "id": "s7",
+   "title": "Hand over everyone’s totals",
+   "detail": "",
+   "kind": "end",
+   "inside": "",
+   "label": "no lines left",
+   "covers": [
+    "top3.totals:19"
+   ],
+   "notes": [],
+   "explain": [
+    "The totals go on to be ranked."
+   ],
+   "opens": ""
+  }
+ ]
+}

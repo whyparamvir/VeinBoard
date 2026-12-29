@@ -1,0 +1,51 @@
+/// Anthropic's Messages format, as documented at platform.claude.com for API version 2026-10-21.
+namespace veinboard.api
+
+priv const ANTHROPIC_URL: str = "https://api.anthropic.com"
+
+priv const ANTHROPIC_MODEL: str = "claude-opus-5-6"
+
+@derive(std.Json)
+priv struct OutputFormat { @std.Json(rename: "type") kind: str, @std.Json(raw) schema: str }
+
+@derive(std.Json)
+priv struct OutputConfig { format: OutputFormat }
+
+/// Leaves thinking to the model's own default.
+@derive(std.Json)
+priv struct AnthropicBody {
+    model: str
+    max_tokens: u64
+    @std.Json(omit_empty) system: str
+    messages: Vec<Message>
+    @std.Json(omit_empty) output_config: Option<OutputConfig>
+}
+
+priv fn ask_anthropic(s: Server, q: veinboard.Ask, format: Format) -> Request {
+    let output_config: Option<OutputConfig> = if format is .Schema { .Some(OutputConfig { format: OutputFormat { kind: "json_schema", schema: q.schema.clone() } }) } else { .None }
+    let headers: Vec<str> = ["Content-Type: application/json", "anthropic-version: 2026-10-21"]
+    if !s.key.is_empty() { headers.push("x-api-key: ${s.key}") }
+    let body = std.json.encode(AnthropicBody {
+        model: s.model.clone()
+        max_tokens: 16000
+        system: q.system.clone()
+        messages: [Message { role: "user", content: q.prompt.clone() }]
+        output_config
+    })
+    Request { url: "${s.base}/v1/messages", headers, body, seconds: s.seconds }
+}
+
+/// The answer in a message. `judge` has already dealt with a first `schema_enforcement_failed`.
+priv fn read_anthropic(s: Server, root: std.json.DocNode) -> str fails { veinboard.AiError } {
+    match text_of(root, "stop_reason") {
+        "refusal" => fail declined(s)
+        "max_tokens" => fail cut_off(s)
+        "model_context_window_exceeded" => fail too_long(s)
+        "schema_enforcement_failed" => fail veinboard.AiError { message: "${s.name} couldn't put its answer in the right form. Try again, or choose another model." }
+        _ => {}
+    }
+    let content = root.get("content") ?? fail unreadable(s)
+    let text = joined_text(content)
+    if text.trim().is_empty() { fail empty(s) }
+    text
+}

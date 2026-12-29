@@ -1,0 +1,16 @@
+/* Shared look. Take colours and type from here, never from a literal. @@ANTON@@ is filled in when bundled. */
+@font-face { font-family: Anton; src: url(fonts/anton.woff2) format("woff2"); }
+:root { --blood: #dc1f3a; --stop: #ff6478; --ground: #0a0a0a; --slab: #131011; --hair: #453638; --bone: #f1e9e4; --ash: #a89a97; --picked: #2a0a10; --poster: Anton, Impact, sans-serif; }
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; background: var(--ground); color: var(--bone); font: 15px/1.45 "Segoe UI", system-ui, sans-serif; }
+button, input, textarea, select { font: inherit; color: inherit; }
+button { border: 0; background: none; padding: 0; text-align: left; cursor: pointer; }
+:focus-visible { outline: 2px solid var(--bone); outline-offset: 2px; }
+.poster { font-family: var(--poster); font-weight: 400; letter-spacing: .02em; line-height: 1.15; margin: 0; }
+.quiet { color: var(--ash); }
+.plain-button { display: inline-block; padding: 8px 14px; border: 1px solid var(--ash); border-radius: 4px; font-weight: 600; text-align: center; }
+.plain-button:hover { border-color: var(--bone); }
+.plain-button[aria-pressed=true] { background: var(--bone); color: var(--ground); }
+.main-button { display: inline-block; padding: 8px 16px; border-radius: 4px; background: var(--blood); color: #fff; font-weight: 600; text-align: center; }
+.field { display: block; width: 100%; background: var(--slab); border: 1px solid var(--hair); border-radius: 4px; padding: 8px 10px; }

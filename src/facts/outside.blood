@@ -1,0 +1,174 @@
+/// Uses of the world outside the program: files, settings, the network, the clock, the screen and
+/// other programs, reached through `std.sys` and `std.os`.
+namespace veinboard.facts
+
+priv struct Outside {
+    /// "uses", "sends", or "stops" for ending the program.
+    kind: str
+    /// What it does, such as `reads the file named in path`.
+    does: str
+}
+
+priv fn uses(does: str) -> Option<Outside> { .Some(Outside { kind: "uses", does: does.clone() }) }
+
+priv fn sends(does: str) -> Option<Outside> { .Some(Outside { kind: "sends", does: does.clone() }) }
+
+/// What the operation `path` does outside the program, or `.None` when it does nothing there.
+/// `first` is its first argument as written.
+priv fn outside(path: str, first: str, all: str) -> Option<Outside> {
+    let parts = path.split(".")
+    if parts.len() < 3 || parts[0] != "std" || !(parts[1] == "sys" || parts[1] == "os") { return .None }
+    let op = parts[parts.len() - 1].clone()
+    if is_upper(op) { return .None }
+    // `std.sys.Fs.read` has a service. `std.sys.write_text` and `std.os.args` don't.
+    let service = if parts.len() == 3 { "" } else { parts[2].clone() }
+    if parts.len() > 4 {
+        // Layers, such as `std.sys.Env.Test.set`, only pretend to be the outside world.
+        return if path.starts_with("std.sys.Fs.Lock.") { sends("lets go of a file lock") } else { .None }
+    }
+    let at = named(first)
+    match service {
+        "Env" => env(op, at),
+        "Fs" | "AtomicFile" => file(op, at, all),
+        "Net" | "Unix" => net(op, at),
+        "Dns" => uses("looks up the network address$at"),
+        "Process" | "IoChild" | "PipeChild" | "ReadPipeChild" => process(op, at),
+        "Clock" => if op == "sleep" { uses("waits for the time$at") } else if op == "zone_offset" { uses("reads the computer's time zone") } else { uses("reads the clock") },
+        "Random" => uses("asks the system for random bytes"),
+        "Stdio" => screen(op, first, at),
+        "Tty" => if op == "winsize" { uses("reads the size of the terminal") } else if op == "prompt_no_echo" { uses("asks for hidden input") } else { sends("changes how the terminal behaves") },
+        "Poll" => if op == "wait" { uses("waits for activity on files or connections") } else { .None },
+        "Signals" => if op == "close" || op == "poll_fd" { .None } else { uses("listens for signals from the system") },
+        "TlsRoots" => uses("reads the certificates the system trusts"),
+        "Fd" | "BorrowedFd" | "DirFd" | "BorrowedDirFd" => handle(op),
+        "" => plain(op, first, all),
+        _ => .None,
+    }
+}
+
+/// How an argument names something: ` "SCORES"` as text, ` named in path` for anything else.
+priv fn named(first: str) -> str {
+    if first.is_empty() { return "" }
+    if first.starts_with("\"") { " $first" } else { " named in $first" }
+}
+
+priv fn env(op: str, at: str) -> Option<Outside> {
+    match op {
+        "var" | "var_bytes" | "var_strict" | "var_non_empty" => uses("reads the environment setting$at"),
+        "vars" | "vars_bytes" | "snapshot" => uses("reads every environment setting"),
+        "arg" | "arg_bytes" | "arg0_bytes" => uses("reads the arguments the program was started with"),
+        "hostname" => uses("reads the computer's name"),
+        _ => .None,
+    }
+}
+
+priv fn file(op: str, at: str, all: str) -> Option<Outside> {
+    if op == "open" || op == "open_os" || op == "open_mode_os" {
+        let writes = all.contains("Write") || all.contains("Create") || all.contains(".Append") || all.contains(".Truncate")
+        return if writes { sends("opens for writing the file$at") } else { uses("opens the file$at") }
+    }
+    if op.starts_with("close") || op.starts_with("native_") || op.starts_with("allow_") || op == "temp_seed" { return .None }
+    if op == "read_link" { return uses("reads the link$at") }
+    if op == "read_some" || op == "read_some_max" || op == "read_at" || op == "read_exact_at" || op.ends_with("_fd") { return uses("reads an open file") }
+    if op.starts_with("read") || op.starts_with("mmap") { return uses("reads the file$at") }
+    if op.starts_with("list") { return uses("lists the folder$at") }
+    if op.starts_with("exists") { return uses("checks whether there is a file or folder$at") }
+    if op.starts_with("stat") || op == "lstat" || op == "size" { return uses("reads the details of the file$at") }
+    if op == "resolve" { return uses("finds the real place of the file$at") }
+    if op.starts_with("remove_tree") { return sends("deletes everything in the folder$at") }
+    if op.starts_with("remove") || op == "abort" { return sends("deletes the file$at") }
+    if op.starts_with("rename") { return sends("renames or moves the file$at") }
+    if op.starts_with("create_dir") || op.starts_with("make_dir") { return sends("creates the folder$at") }
+    if op.starts_with("copy") { return sends("copies the file$at") }
+    if op == "write_all" || op == "write_at" || op.starts_with("commit") { return sends("writes to an open file") }
+    if op.starts_with("write") || op == "create" || op == "create_os" { return sends("writes the file$at") }
+    if op.starts_with("sync") { return sends("makes sure written data is on the disk") }
+    if op.starts_with("lock") || op.starts_with("try_lock") || op == "with_lock" { return sends("locks the file$at") }
+    if op.starts_with("symlink") || op.starts_with("link") { return sends("creates a link to$at") }
+    if op == "truncate" { return sends("cuts an open file short") }
+    if op.starts_with("set_times") { return sends("changes the times of the file$at") }
+    if op == "exchange" { return sends("swaps the file$at with another") }
+    .None
+}
+
+priv fn net(op: str, at: str) -> Option<Outside> {
+    if op.starts_with("send") { return sends("sends data over the network") }
+    if op == "shutdown_write" { return sends("tells the other side of a connection that nothing more is coming") }
+    if op == "connect" || op == "connect_start" || op == "connect_fd" { return sends("connects to the network address$at") }
+    if op.starts_with("recv") || op == "readable" { return uses("receives data from the network") }
+    if op.starts_with("accept") { return uses("accepts a network connection") }
+    if op.starts_with("listen") || op == "bind" { return uses("listens for network connections at the address$at") }
+    if op == "local_port" || op == "local_addrs" || op == "peer" { return uses("reads the details of a network connection") }
+    .None
+}
+
+priv fn process(op: str, at: str) -> Option<Outside> {
+    if op == "exit" { return .Some(Outside { kind: "stops", does: "ends the whole program at once" }) }
+    if op.starts_with("run") || op.starts_with("spawn") || op == "exec_replace" { return sends("runs another program$at") }
+    if op == "kill" || op == "abort" { return sends("stops another program") }
+    if op.starts_with("write") { return sends("sends data to another program") }
+    if op.starts_with("read") { return uses("reads what another program prints") }
+    if op == "close" || op.starts_with("wait") { return uses("waits for another program to finish") }
+    if op == "self_path" || op == "pid" { return uses("reads this program's own details") }
+    .None
+}
+
+priv fn screen(op: str, first: str, at: str) -> Option<Outside> {
+    if op.starts_with("read") { return uses("reads what is typed or piped in") }
+    if op.starts_with("stdin") { return uses("reads the details of what is piped in") }
+    if op.starts_with("write_out") { return sends("writes $first to the screen") }
+    if op == "eprintln" || op.starts_with("write_err") { return sends("writes $first to the error output") }
+    if op == "is_tty" { return uses("checks whether it runs in a terminal") }
+    .None
+}
+
+/// Operations on an open file or folder.
+priv fn handle(op: str) -> Option<Outside> {
+    if op.starts_with("read") || op.starts_with("pread") || op.starts_with("mmap") { return uses("reads an open file") }
+    if op.starts_with("pwrite") || op.starts_with("write") { return sends("writes to an open file") }
+    if op.starts_with("list") || op.starts_with("fstat") || op.starts_with("access") || op.starts_with("statx") || op.starts_with("open") { return uses("reads the details of files in an open folder") }
+    if op.starts_with("mkdir") || op.starts_with("rename") || op.starts_with("unlink") || op.starts_with("remove") || op.starts_with("link") || op.starts_with("symlink") || op.starts_with("utimens") || op == "sync" { return sends("changes files in an open folder") }
+    .None
+}
+
+/// Operations straight under `std.sys` or `std.os`.
+priv fn plain(op: str, first: str, all: str) -> Option<Outside> {
+    let at = named(first)
+    match op {
+        "env" | "env_bytes" | "env_knob" => uses("reads the environment setting$at"),
+        "environ_bytes" => uses("reads every environment setting"),
+        "args" | "args_bytes" | "arg_bytes" | "argv0_bytes" => uses("reads the arguments the program was started with"),
+        "home_dir" | "home_dir_for" => uses("looks up the person's home folder"),
+        "config_dir" | "config_dir_for" | "cache_dir" | "cache_dir_for" | "state_dir" | "state_dir_for" | "temp_dir" | "temp_dir_for" => uses("looks up a folder set aside for programs"),
+        "cwd" => uses("looks up the folder the program runs in"),
+        "which" | "which_for" => uses("looks for the program$at"),
+        "cpu_count" => uses("reads how many processors the computer has"),
+        "print" => sends("writes $first to the screen"),
+        "eprint" | "write_stderr" => sends("writes $first to the error output"),
+        "write_raw_all" => sends("writes to an open file or the screen"),
+        "stdin_size" | "stdin_stat" => uses("reads the details of what is piped in"),
+        "filter" => sends("reads what is piped in and writes to the screen"),
+        "exit" | "exec_replace" => process(op, at),
+        "write_text" => sends("writes the file$at"),
+        "unlink_bytes" | "unlink_bytes_quiet" | "remove_all" => sends("deletes the file$at"),
+        "rmdir_bytes" => sends("deletes the folder$at"),
+        "mkdir_bytes" => sends("creates the folder$at"),
+        "rename_bytes" => sends("renames or moves the file$at"),
+        "link_bytes" | "symlink" | "symlinkat" => sends("creates a link to$at"),
+        "ftruncate" => sends("cuts an open file short"),
+        "futimens" | "utimens" | "set_file_mode" => sends("changes the details of a file"),
+        "open_bytes" | "openat" => file("open", at, all),
+        "stat_bytes" | "lstat_bytes" => uses("reads the details of the file$at"),
+        "mmap_ro" | "mmap_ro_fd" | "mmap_ro_fd_at" => uses("reads a file"),
+        "sleep" | "win_sleep_ns" => uses("waits for a while"),
+        "dial_udp" | "bind_udp" => net("connect", at),
+        _ => {
+            if op.starts_with("run_") || op.starts_with("spawn") { return process(op, at) }
+            if op.starts_with("tcp_") || op.starts_with("unix_") {
+                return if op.contains("connect") { net("connect", at) } else if op.contains("listen") { net("listen", at) } else if op.contains("accept") { net("accept", at) } else { .None }
+            }
+            if op.starts_with("send") || op.starts_with("recv") || op.starts_with("accept") || op == "bind" || op == "connect_fd" { return net(op, at) }
+            .None
+        },
+    }
+}

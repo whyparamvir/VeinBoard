@@ -1,0 +1,99 @@
+/// Moving marks and feedback to a new chart of the same part.
+namespace veinboard.store
+
+/// `review` after the chart of `part` changed from `old` to `new`. `old` is missing when there was
+/// no readable chart, in which case the titles saved with the marks have to do.
+priv fn carry(review: Kept, part: str, old: Option<veinboard.Chart>, new: veinboard.Chart) -> Kept {
+    if old is .Some(o) && o == new { return review.clone() }
+    let next = Kept {
+        marks: [m.clone() for m in review.marks if m.part != part],
+        feedback: [],
+        was_wrong: [w.clone() for w in review.was_wrong if w.part != part],
+    }
+    for f in review.feedback {
+        next.feedback.push(if f.part == part { carry_feedback(f, old, new) } else { f.clone() })
+    }
+    let used: Vec<u64> = []
+    for m in review.marks {
+        if m.part != part { continue }
+        let wrong = m.verdict == "wrong" || review.was_wrong.contains(Spot { part: part.clone(), step: m.step.clone() })
+        let place = place_in(new, old, m.step, m.title)
+        if place is .Some(i) && !used.contains(i) {
+            used.push(i)
+            let step = new.steps[i]
+            next.marks.push(veinboard.Mark { part: part.clone(), step: step.id.clone(), title: step.title.clone(), verdict: "again" })
+            if wrong { next.was_wrong.push(Spot { part: part.clone(), step: step.id.clone() }) }
+        } else if wrong {
+            let text = "Marked wrong before the chart changed: ${m.title}"
+            next.feedback.push(with_id(next.feedback, veinboard.Feedback { id: "", part: part.clone(), steps: [], titles: [m.title.clone()], text }))
+        }
+    }
+    next
+}
+
+/// `f` with its steps found again in `new`, in chart order. Titles of steps that are gone go last,
+/// without an id, because their old ids may now belong to other steps.
+priv fn carry_feedback(f: veinboard.Feedback, old: Option<veinboard.Chart>, new: veinboard.Chart) -> veinboard.Feedback {
+    let places: Vec<u64> = []
+    let gone: Vec<str> = []
+    for i in 0..f.titles.len() {
+        let id = if i < f.steps.len() { f.steps[i].clone() } else { "" }
+        let place = place_in(new, old, id, f.titles[i])
+        if place is .Some(p) && !places.contains(p) { places.push(p) } else { gone.push(f.titles[i].clone()) }
+    }
+    places.sort()
+    let titles = [new.steps[p].title.clone() for p in places]
+    titles.append_move(move gone)
+    veinboard.Feedback { steps: [new.steps[p].id.clone() for p in places], titles, ..f.clone() }
+}
+
+/// Where the step `id`, titled `title` in the old chart, is in the new one. When several steps share
+/// that title, the second one before is the second one now. Without an old chart to count in, the
+/// one that kept its id wins, and then the first.
+priv fn place_in(new: veinboard.Chart, old: Option<veinboard.Chart>, id: str, title: str) -> Option<u64> {
+    let same = titled(new, title)
+    if same.is_empty() { return .None }
+    if old is .Some(o) {
+        let before = titled(o, title)
+        for n in 0..before.len() {
+            if o.steps[before[n]].id == id { return same.get_cloned(n) }
+        }
+    }
+    for i in same {
+        if new.steps[i].id == id { return .Some(i) }
+    }
+    .Some(same[0])
+}
+
+/// Positions of the steps called `title`.
+priv fn titled(chart: veinboard.Chart, title: str) -> Vec<u64> {
+    [i for i in 0..chart.steps.len() if chart.steps[i].title == title]
+}
+
+/// `f` with an id made from what it says, so that two people's reviews can be merged without two
+/// pieces of feedback getting the same id, and an id never comes back meaning something else.
+priv fn with_id(others: Vec<veinboard.Feedback>, f: veinboard.Feedback) -> veinboard.Feedback {
+    let n: u64 = 0
+    loop {
+        let code = std.enc.hex_32(std.hash.blake3("$n ${std.json.encode(f)}"))
+        let id = "fb-${code[0..16]}"
+        if !others.any({ o => o.id == id }) { return veinboard.Feedback { id, ..f.clone() } }
+        n += 1
+    }
+}
+
+/// `text` without blank space at either end, in any language's idea of blank.
+priv fn trimmed(text: str) -> str {
+    let from: Option<u64> = .None
+    let to: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let c = std.text.decode_char(text, at)
+        if !std.text.is_whitespace(c.c) {
+            if from is .None { from = .Some(at) }
+            to = at + c.len
+        }
+        at += c.len
+    }
+    if from is .Some(start) { text[start..to].clone() } else { "" }
+}

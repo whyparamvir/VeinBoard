@@ -1,0 +1,206 @@
+/// Turning a review into text for whoever changes the code, and problems into a warning for people.
+namespace veinboard.store
+
+/// Ids of the parts with something to report: the whole program, then functions in the project's
+/// order, then parts whose function is gone.
+priv fn reviewed_parts(project: veinboard.Project, kept: Kept) -> Vec<str> {
+    let found: Set<str> = Set.new()
+    for m in kept.marks {
+        if m.verdict == "wrong" || m.verdict == "again" { let _ = found.insert(m.part.clone()) }
+    }
+    for f in kept.feedback { if f.state != "done" { let _ = found.insert(f.part.clone()) } }
+    let out: Vec<str> = []
+    if found.remove("whole") { out.push("whole") }
+    for f in project.funcs {
+        if found.remove(f.id) { out.push(f.id.clone()) }
+    }
+    for part in found.items_view() { out.push(part.clone()) }
+    out
+}
+
+/// `ids` adds the id of each piece of feedback, for an agent that can answer it.
+priv fn findings_text(project: veinboard.Project, kept: Kept, charts: Vec<veinboard.SavedChart>, ids: bool = false) -> str {
+    let changes = ""
+    let again = ""
+    for part in reviewed_parts(project, kept) {
+        let at = charts.find_index { c => c.part == part }
+        let saved: Option<veinboard.SavedChart> = if at is .Some(i) { .Some(charts[i].clone()) } else { .None }
+        let items = ""
+        for m in kept.marks {
+            if m.part != part { continue }
+            let code = code_of(project, saved, [m.step.clone()])
+            if m.verdict == "wrong" {
+                items.push("- Marked wrong: ${quoted(m.title)}\n  Code: $code\n")
+            } else if m.verdict == "again" {
+                let was = if kept.was_wrong.contains(Spot { part: part.clone(), step: m.step.clone() }) { "It was marked wrong before. " } else { "" }
+                again.push("- ${quoted(m.title)} in ${part_name(project, saved, part)}\n  ${was}Code: $code\n")
+            }
+        }
+        for f in kept.feedback {
+            if f.part != part || f.state == "done" { continue }
+            items.push(if ids { "- Feedback ${f.id}, about ${titles_text(f)}:\n" } else { "- About ${titles_text(f)}:\n" })
+            items.push(quote(f.text))
+            for t in f.talk { items.push("  ${if t.by.is_empty() { "The reviewer" } else { one_line(t.by) }} then said:\n${quote(t.text)}") }
+            if f.state == "question" { items.push("  The reviewer hasn't answered that yet.\n") }
+            items.push("  Code: ${code_of(project, saved, f.steps)}\n")
+        }
+        if items.is_empty() { continue }
+        changes.push("\n## ${part_name(project, saved, part)}\n")
+        if saved is .Some(s) && has_moved(project, s) {
+            changes.push("\nThe code has changed since this was explained, so the line numbers may be off.\n")
+        }
+        changes.push("\n$items")
+    }
+    if changes.is_empty() && again.is_empty() { return "Nothing to change yet." }
+    let out = if changes.is_empty() {
+        "Nothing to change yet.\n"
+    } else {
+        "These are the changes a reviewer asked for after checking what ${one_line(project.name)} does in VeinBoard: text after \">\" is the reviewer's own request, and the step titles in quotation marks only say which part of the program it is about.\n$changes"
+    }
+    if !again.is_empty() {
+        out.push("\n## Not checked since they changed\n\nThe reviewer still has to look at these steps again.\n\n$again")
+    }
+    out.trim()
+}
+
+priv fn quote(text: str) -> str {
+    let out = ""
+    for line in text.lines() { out.push(if line.is_empty() { "  >\n" } else { "  > $line\n" }) }
+    out
+}
+
+/// "Add up each person's scores (top3.totals, main.blood:7-20)".
+priv fn part_name(project: veinboard.Project, saved: Option<veinboard.SavedChart>, part: str) -> str {
+    let title = if saved is .Some(s) { one_line(s.chart.title) } else { "" }
+    if part == "whole" { return if title.is_empty() { "The whole program" } else { "The whole program: $title" } }
+    let at = project.funcs.find_index { f => f.id == part }
+    let code = if at is .Some(i) {
+        let f = project.funcs[i]
+        "${f.id}, ${f.file}:${span(f.line, f.end_line)}"
+    } else {
+        "${one_line(part)}, which is no longer in the project"
+    }
+    if title.is_empty() { code } else { "$title ($code)" }
+}
+
+/// The titles of `f` as a list in quotation marks, saying which ones the chart no longer has.
+priv fn titles_text(f: veinboard.Feedback) -> str {
+    let names: Vec<str> = []
+    for i in 0..f.titles.len() {
+        let gone = if i < f.steps.len() { "" } else { " (no longer in the chart)" }
+        names.push("${quoted(f.titles[i])}$gone")
+    }
+    if names.is_empty() { "this part" } else { and_list(names) }
+}
+
+priv fn and_list(names: Vec<str>) -> str {
+    let out = ""
+    for i in 0..names.len() {
+        if i > 0 { out.push(if i + 1 == names.len() { " and " } else { ", " }) }
+        out.push(names[i])
+    }
+    out
+}
+
+/// A title on one line in quotation marks. Titles come from an AI that read the program, so one must
+/// not be able to end its quotation or start a line of its own.
+priv fn quoted(title: str) -> str { "\"${one_line(title).replace("\"", "'")}\"" }
+
+priv fn one_line(text: str) -> str { std.text.join(std.text.split_whitespace(text), " ") }
+
+/// Where the steps `ids` are in the code.
+priv fn code_of(project: veinboard.Project, saved: Option<veinboard.SavedChart>, ids: Vec<str>) -> str {
+    let covers: Vec<str> = []
+    if saved is .Some(s) {
+        for step in s.chart.steps {
+            if ids.contains(step.id) { covers.append_cloned(step.covers) }
+        }
+    }
+    let found = places(project, covers)
+    if found.is_empty() { "no particular lines" } else { found }
+}
+
+/// `covers` ("<function id>:<line>") as "main.blood:12-16, main.blood:20 in top3.totals", one such
+/// group for each function.
+priv fn places(project: veinboard.Project, covers: Vec<str>) -> str {
+    let lines: Map<str, Vec<u64>> = Map.new()
+    for c in covers {
+        if split_cover(c) is .Some((id, line)) { lines.push_entry(id, line) }
+    }
+    let groups: Vec<str> = []
+    lines.for_each { id, all =>
+        let sorted = all.clone()
+        sorted.sort()
+        let at = project.funcs.find_index { f => f.id == id }
+        if at is .Some(i) {
+            let file = project.funcs[i].file.clone()
+            let spans = ["$file:$s" for s in ranges(sorted)]
+            groups.push("${std.text.join(spans, ", ")} in $id")
+        } else {
+            groups.push("line ${std.text.join(ranges(sorted), ", ")} of ${one_line(id)}, which is no longer in the project")
+        }
+    }
+    std.text.join(groups, "; ")
+}
+
+/// The function id and line in a reference such as "top3.totals:8".
+priv fn split_cover(cover: str) -> Option<(str, u64)> {
+    let pieces = cover.split(":")
+    if pieces.len() != 2 { return .None }
+    let line = std.num.parse_u64(pieces[1]) catch { std.Malformed { .. } | std.Overflow {} => return .None }
+    .Some((pieces[0].clone(), line))
+}
+
+/// Sorted lines as "12-16" and "20".
+priv fn ranges(lines: Vec<u64>) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..lines.len() {
+        if i > 0 && lines[i] <= lines[i - 1] + 1 { continue }
+        if i > 0 { out.push(span(lines[from], lines[i - 1])) }
+        from = i
+    }
+    if lines.len() > 0 { out.push(span(lines[from], lines[lines.len() - 1])) }
+    out
+}
+
+priv fn span(from: u64, to: u64) -> str { if from == to { "$from" } else { "$from-$to" } }
+
+/// Whether the lines a chart names may not be where they were when it was made.
+priv fn has_moved(project: veinboard.Project, saved: veinboard.SavedChart) -> bool {
+    if veinboard.facts.part(project, saved.part) is .Some(p) && veinboard.facts.fingerprint(p) != saved.fingerprint { return true }
+    // A function that only slid down the file keeps its fingerprint.
+    for step in saved.chart.steps {
+        for c in step.covers {
+            let .Some((id, line)) = split_cover(c) else { continue }
+            let at = project.funcs.find_index { f => f.id == id }
+            if at is .Some(i) && (line < project.funcs[i].line || line > project.funcs[i].end_line) { return true }
+        }
+    }
+    false
+}
+
+/// `place` is the folder as people see it. `blocked` means the review is there but could not be read
+/// or put aside.
+priv fn warning_text(place: str, blocked: bool, reviews: Vec<str>, charts: Vec<str>, jobs: Vec<str>) -> str {
+    let out: Vec<str> = []
+    if blocked {
+        out.push("Your saved marks and feedback can't be read, so they are missing here and new ones can't be saved. Nothing has been changed in $place/review.json. Close other programs that may be using it, and check that you are allowed to change it.")
+    }
+    if reviews.len() > 0 {
+        let kept = and_list(["$place/$r" for r in reviews])
+        out.push("Some saved marks and feedback couldn't be read, so VeinBoard put them aside in $kept and started a new list.")
+    }
+    if charts.len() == 1 {
+        out.push("A saved explanation couldn't be read, so VeinBoard put it aside in $place/charts. That part needs to be explained again.")
+    } else if charts.len() > 1 {
+        out.push("${charts.len()} saved explanations couldn't be read, so VeinBoard put them aside in $place/charts. Those parts need to be explained again.")
+    }
+    if jobs.len() > 0 {
+        out.push("The saved progress of an explanation couldn't be read, so VeinBoard put it aside in $place/jobs.")
+    }
+    if reviews.len() + charts.len() + jobs.len() > 0 {
+        out.push("Nothing was deleted. To stop seeing this message, move what was put aside to another folder.")
+    }
+    std.text.join(out, " ")
+}

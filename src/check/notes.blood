@@ -1,0 +1,146 @@
+/// Whether the side notes mention every failure and every use of the outside world.
+namespace veinboard.check
+
+/// One note can speak for this many separate things.
+const MAX_CLAIMS: u64 = 6
+/// Fact kinds, most serious first.
+const FACT_KINDS: [str; 5] = ["stops", "caught", "sends", "uses", "crash"]
+
+/// Note kinds that say what a fact of this kind needs said. Empty means any kind will do.
+priv fn fitting(kind: str) -> Vec<str> {
+    match kind {
+        "stops" => ["stops"],
+        "caught" => ["stops", "answer", "sends"],
+        "sends" => ["sends"],
+        "uses" => ["uses"],
+        "crash" => ["crashes", "stops"],
+        _ => [],
+    }
+}
+
+priv fn gap(kind: str, n: u64) -> str {
+    match kind {
+        "stops" => if n == 1 { "It leaves out something that can stop the program." } else { "It leaves out $n things that can stop the program." },
+        "caught" => if n == 1 { "It leaves out a problem the program handles itself." } else { "It leaves out $n problems the program handles itself." },
+        "sends" => if n == 1 { "It leaves out something the program shows, saves or sends." } else { "It leaves out $n things the program shows, saves or sends." },
+        "uses" => if n == 1 { "It leaves out something the program needs from outside." } else { "It leaves out $n things the program needs from outside." },
+        "crash" => if n == 1 { "It leaves out something that can crash the program." } else { "It leaves out $n things that can crash the program." },
+        _ => if n == 1 { "It leaves out something the program does." } else { "It leaves out $n things the program does." },
+    }
+}
+
+/// One issue per kind of fact, with every fact quoted for the AI.
+priv fn missing_facts(chart: veinboard.Chart, part: veinboard.Part) -> Vec<veinboard.Issue> {
+    let kinds: Vec<str> = [k.clone() for k in FACT_KINDS]
+    for f in part.facts {
+        if !kinds.contains(f.kind) { kinds.push(f.kind.clone()) }
+    }
+    let out: Vec<veinboard.Issue> = []
+    for kind in kinds {
+        let n: u64 = 0
+        let list = ""
+        for fact in part.facts {
+            if fact.kind != kind || !fact.must || mentioned(chart, fact) { continue }
+            n += 1
+            list.push("\n- ${fact.id} (${fact.func}:${fact.line}): ${fact.text}${misplaced(chart, fact)}")
+        }
+        if n == 0 { continue }
+        let allowed = fitting(kind)
+        let which = if allowed.is_empty() { "a note" } else { "a note of kind \"${std.text.join(allowed, "\" or \"")}\"" }
+        out.push(issue("fact", gap(kind, n), "Each of these needs $which that says so in plain words and has the fact's id in \"about\". One note may deal with several when they mean the same to a person:$list"))
+    }
+    out
+}
+
+priv fn mentioned(chart: veinboard.Chart, fact: veinboard.Fact) -> bool {
+    let allowed = fitting(fact.kind)
+    for step in chart.steps {
+        for note in step.notes {
+            if note.about.contains(fact.id) && !is_blank(note.text) && (allowed.is_empty() || allowed.contains(note.kind)) { return true }
+        }
+    }
+    false
+}
+
+/// Why a note that does name the fact didn't count.
+priv fn misplaced(chart: veinboard.Chart, fact: veinboard.Fact) -> str {
+    for i in 0..chart.steps.len() {
+        for note in chart.steps[i].notes {
+            if !note.about.contains(fact.id) { continue }
+            if is_blank(note.text) { return " (the note in ${step_name(chart, i)} has no text)" }
+            return " (${step_name(chart, i)} has it in a note of kind \"${note.kind}\", which doesn't say this)"
+        }
+    }
+    ""
+}
+
+/// Catches one note that claims a pile of facts it can't really be about.
+priv fn stretched_notes(chart: veinboard.Chart, part: veinboard.Part, coverage: Coverage) -> Vec<veinboard.Issue> {
+    let bad: Vec<str> = []
+    for i in 0..chart.steps.len() {
+        for note in chart.steps[i].notes {
+            let claims = separate_claims(chart.steps[i], note, i, part, coverage)
+            if claims > MAX_CLAIMS {
+                bad.push("the note \"${note.text}\" in ${step_name(chart, i)} claims $claims separate things (${std.text.join(note.about, ", ")})")
+            }
+        }
+    }
+    if bad.is_empty() { return [] }
+    [issue("fact", "One side note claims to cover too many different things, so something may be missing.", "A note may name at most $MAX_CLAIMS unrelated facts. Split it into notes on the steps where each thing happens: ${std.text.join(bad, "; ")}.")]
+}
+
+/// How many different things a note claims. These count once: facts in the function the step opens,
+/// facts on the step's own lines with the same wording, and facts on one line. A failure that a
+/// caller only passes on doesn't count at all.
+priv fn separate_claims(step: veinboard.Step, note: veinboard.Note, at: u64, part: veinboard.Part, coverage: Coverage) -> u64 {
+    let claimed: Vec<veinboard.Fact> = []
+    for fact in part.facts {
+        if fact.must && note.about.contains(fact.id) { claimed.push(fact.clone()) }
+    }
+    if claimed.len() <= MAX_CLAIMS { return claimed.len() }
+    let own: Set<str> = Set.new()
+    for k in coverage.by_step[at] { let _ = own.insert(coverage.needs[k].ref.clone()) }
+    let groups: Set<str> = Set.new()
+    for fact in claimed {
+        let place = "${fact.func}:${fact.line}"
+        if step.opens != part.id && fact.func == step.opens {
+            let _ = groups.insert("opened")
+        } else if passed_on(fact, claimed, part) {
+            continue
+        } else if own.contains(place) {
+            let _ = groups.insert("same ${gist_of(fact.text)}")
+        } else {
+            let _ = groups.insert(move place)
+        }
+    }
+    groups.len()
+}
+
+/// A fact's wording without quoted text and numbers, so that two messages shown on two lines read
+/// as the same kind of thing.
+priv fn gist_of(text: str) -> str {
+    let out = ""
+    let quoted = false
+    for piece in text.split("\"") {
+        if !quoted {
+            for c in piece.chars() {
+                if !(c >= '0' && c <= '9') { std.text.push_scalar(mut out, c) }
+            }
+        }
+        quoted = !quoted
+    }
+    out
+}
+
+/// True when the fact's line calls a function whose own failure the note already claims.
+priv fn passed_on(fact: veinboard.Fact, claimed: Vec<veinboard.Fact>, part: veinboard.Part) -> bool {
+    if fact.kind != "stops" && fact.kind != "caught" { return false }
+    let line = source_at(part, fact.func, fact.line)
+    for f in part.funcs {
+        if f.id == fact.func || !calls(line, f.name) { continue }
+        for other in claimed {
+            if other.func == f.id { return true }
+        }
+    }
+    false
+}

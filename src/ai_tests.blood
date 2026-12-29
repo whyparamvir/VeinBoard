@@ -1,0 +1,287 @@
+namespace veinboard.ai
+
+priv fn preset(id: str) -> Preset fails { NotFound } {
+    for p in catalog() {
+        if p.settings.preset == id { return p.clone() }
+    }
+    fail NotFound {}
+}
+
+priv fn ran(code: u64, out: str, err: str) -> veinboard.run.Ran {
+    veinboard.run.Ran { code, out: out.clone(), err: err.clone(), timed_out: false }
+}
+
+/// The answer `id`'s tool gave, or the sentence shown instead.
+priv fn heard(id: str, code: u64, out: str, err: str) -> str {
+    let p = preset(id) catch { NotFound {} => return "no such preset" }
+    reply(p.settings, ran(code, out, err), "THE QUESTION") catch { veinboard.AiError { message } => "! $message" }
+}
+
+test "every preset is complete, and only the last two need setting up by hand" {
+    let all = catalog()
+    assert all.len() == 14
+    for p in all {
+        assert !p.blurb.is_empty() && !p.help.is_empty() && !p.settings.label.is_empty() && p.settings.timeout_s >= 60
+        assert !p.found
+        if p.settings.kind == "cli" && p.settings.preset != "custom" { assert p.settings.command.len() > 1 }
+        if p.settings.kind == "api" {
+            assert p.settings.base_url.starts_with("https://") != p.local
+            assert p.settings.key_env.is_empty() == p.local
+        }
+        // Whatever we offer has to be something `save` accepts.
+        assert !holds_key(p.settings)
+    }
+    let a = preset("anthropic")?
+    assert a.settings.style == "anthropic" && a.settings.base_url == "https://api.anthropic.com"
+    assert a.settings.model == "claude-opus-5-6" && a.settings.key_env == "ANTHROPIC_API_KEY"
+}
+
+test "every tool's arguments get through an npm script on Windows" {
+    for p in catalog() {
+        for a in p.settings.command { assert veinboard.run.cmd_quote(a) is .Some(_) }
+    }
+}
+
+test "ready ones come first, then local ones" {
+    let all = in_order([with_tool(preset("claude")?, false), with_tool(preset("codex")?, true), preset("ollama")?, preset("custom")?])
+    let ids: Vec<str> = []
+    for p in all { ids.push(p.settings.preset.clone()) }
+    assert ids == ["codex", "ollama", "claude", "custom"]
+}
+
+test "a local server is ready only when it is running with a model" {
+    let p = preset("llamacpp")?
+    assert !with_server(p, [Server { preset: "ollama", base_url: "http://127.0.0.1:11434/v1", models: ["llama3"] }]).found
+    let up = with_server(p, [Server { preset: "llamacpp", base_url: "http://127.0.0.1:8080/v1", models: ["qwen"] }])
+    assert up.found && up.local && up.settings.base_url == "http://127.0.0.1:8080/v1"
+    assert up.help.contains("qwen") && up.settings.model.is_empty()
+    let empty = with_server(p, [Server { preset: "llamacpp", base_url: "http://127.0.0.1:9931/v1", models: [] }])
+    assert !empty.found && empty.help.contains("no model yet")
+}
+
+test "Ollama's help always warns about long programs and cloud models" {
+    let p = preset("ollama")?
+    let lists: Vec<Vec<str>> = [["llama3"], []]
+    for models in lists {
+        let help = with_server(p, [Server { preset: "ollama", base_url: "http://127.0.0.1:11434/v1", models: models.clone() }]).help
+        assert help.contains("context length") && help.contains("cloud models")
+    }
+    assert with_server(p, []).help.contains("context length")
+    assert !preset("lmstudio")?.help.contains("context length")
+}
+
+test "only an AI server's reply counts as one" {
+    assert (models_in(r#"{"object":"list","data":[{"id":"llama3:8b","object":"model"},{"id":"qwen3"}]}"#) ?? []) == ["llama3:8b", "qwen3"]
+    assert (models_in(r#"{"object":"list","data":null}"#) ?? ["x"]).len() == 0
+    assert models_in("") is .None
+    assert models_in("<html>My other app</html>") is .None
+    assert models_in(r#"{"status":"ok"}"#) is .None
+}
+
+test "a chosen model is passed to the tools that take one" {
+    let s = preset("codex")?.settings
+    assert arguments(s) == s.command
+    s.model = "some-model"
+    let argv = arguments(s)
+    assert argv.len() == s.command.len() + 2 && argv[argv.len() - 1] == "some-model"
+    let mine = preset("custom")?.settings
+    mine.command = ["ollama", "run", "llama3"]
+    mine.model = "ignored"
+    assert arguments(mine) == ["ollama", "run", "llama3"]
+}
+
+test "a nested Claude Code loses its parent's variables, and nobody else does" {
+    let inside: Vec<(str, str)> = [("PATH", "x"), ("CLAUDECODE", "1")]
+    let outside: Vec<(str, str)> = [("PATH", "x"), ("CLAUDE_CODE_USE_BEDROCK", "1")]
+    assert hidden_variables("claude", inside) == ["VEINBOARD_KEY", "CLAUDECODE", "CLAUDE_CODE_*"]
+    assert hidden_variables("claude", outside) == ["VEINBOARD_KEY"]
+    assert hidden_variables("codex", inside) == ["VEINBOARD_KEY"]
+}
+
+test "Claude Code: the answer, and an expired sign-in" {
+    assert heard("claude", 0, r#"{"type":"result","subtype":"success","is_error":false,"result":"{\"title\":\"A\"}","usage":{"x":1}}"#, "") == r#"{"title":"A"}"#
+    let expired = r#"{"type":"result","subtype":"success","is_error":true,"result":"Failed to authenticate. API Error: 401 {\"type\":\"error\",\"error\":{\"type\":\"authentication_error\",\"message\":\"OAuth access token has expired. Re-authenticate to continue.\"},\"request_id\":\"req_011429\"}"}"#
+    for code in [0u64, 1u64] {
+        assert heard("claude", code, expired, "") == "! Claude Code needs you to sign in again. To do that, run `claude auth login` in a terminal, then try again."
+    }
+    assert heard("claude", 0, r#"{"type":"result","is_error":true,"result":"You've hit your limit · resets 3pm"}"#, "").contains("limit for Claude Code is used up")
+    assert heard("claude", 1, "", "error: unknown option '--strict-mcp-config'").contains("Update Claude Code")
+    assert heard("claude", 0, r#"{"type":"result","is_error":false,"result":""}"#, "").contains("empty answer")
+    assert heard("claude", 0, r#"{"type":"result","subtype":"error_max_turns","is_error":false}"#, "").contains("stopped before it answered")
+}
+
+test "a notice before a tool's JSON is skipped" {
+    assert heard("claude", 0, "Update available é\n{\"type\":\"result\",\"is_error\":false,\"result\":\"yes\"}\nBye\n", "") == "yes"
+    assert heard("gemini", 0, "Loaded cached credentials.\r\n{\r\n  \"response\": \"yes\",\r\n  \"stats\": {}\r\n}\r\n", "") == "yes"
+}
+
+test "Codex: the last message is the answer, and a dropped connection it got over is not a failure" {
+    let lines = r#"{"type":"thread.started","thread_id":"0199"}
+{"type":"turn.started"}
+{"type":"error","message":"Reconnecting... 1/5"}
+{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"Let me look."}}
+{"type":"item.completed","item":{"id":"item_2","type":"command_execution","text":"ls"}}
+{"type":"item.completed","item":{"id":"item_3","type":"agent_message","text":"The answer"}}
+{"type":"turn.completed","usage":{"input_tokens":1}}"#
+    assert heard("codex", 0, lines, "") == "The answer"
+    let limit = r#"{"type":"turn.started"}
+{"type":"error","message":"You've hit your usage limit. Upgrade to Pro or try again at 5:01 PM."}
+{"type":"turn.failed","error":{"message":"You've hit your usage limit. Upgrade to Pro or try again at 5:01 PM."}}"#
+    assert heard("codex", 1, limit, "").contains("limit for Codex is used up")
+    let model = r#"{"type":"turn.failed","error":{"message":"The 'gpt-x' model is not supported when using Codex with a ChatGPT account."}}"#
+    assert heard("codex", 1, model, "").contains("can't use the model")
+    assert heard("codex", 1, "", "Not logged in. Run codex login").contains("sign in again")
+}
+
+test "Gemini CLI: the answer, and an error on either stream" {
+    assert heard("gemini", 0, r#"{"response":"yes","stats":{}}"#, "") == "yes"
+    let bad = r#"{"error":{"type":"Error","message":"API key not valid. Please pass a valid API key.","code":400}}"#
+    assert heard("gemini", 1, bad, "").contains("sign in again")
+    assert heard("gemini", 1, "", bad).contains("sign in again")
+    assert heard("gemini", 1, "", "request failed: 429 RESOURCE_EXHAUSTED").contains("used up")
+}
+
+test "OpenCode: pieces of one answer join up, and both kinds of error are read" {
+    let lines = r#"{"type":"step_start","part":{"id":"p0"}}
+{"type":"text","part":{"id":"p1","type":"text","text":"The ans"}}
+{"type":"text","part":{"id":"p1","type":"text","text":"wer"}}
+{"type":"text","part":{"id":"p2","type":"text","text":"More"}}"#
+    assert heard("opencode", 0, lines, "") == "The answer\nMore"
+    assert heard("opencode", 1, r#"{"type":"error","error":{"type":"unknown","message":"Unauthorized"}}"#, "").contains("type `/connect`")
+    assert heard("opencode", 1, r#"{"type":"error","error":{"name":"APIError","data":{"message":"model not found"}}}"#, "").contains("can't use the model")
+}
+
+test "a plain command's output is the answer unless it failed" {
+    assert heard("custom", 0, "  the answer \n", "loading...") == "the answer"
+    assert heard("copilot", 1, "", "Error: No authentication information found.").contains("copilot login")
+    assert heard("custom", 3, "partial", "").contains("Your own command stopped before it answered")
+    assert heard("custom", 0, "", "").contains("empty answer")
+    assert heard("custom", 0, "", "some warning").contains("empty answer")
+}
+
+test "an error never repeats the question or a key" {
+    let said = heard("copilot", 1, "", "Error: THE QUESTION sk-abcdefghijklmnopqrstuvwxyz")
+    assert !said.contains("QUESTION") && !said.contains("sk-")
+}
+
+test "words in the question don't change what an error means" {
+    let s = preset("custom")?.settings
+    let input = "Explain the login page and its rate limit 429"
+    let message = reply(s, ran(1, "", "$input\nECONNREFUSED"), input) catch { veinboard.AiError { message } => message }
+    assert message.contains("internet connection")
+}
+
+test "numbers inside ids and longer numbers are not error codes" {
+    assert has_number("api error: 401 {", "401") && has_number("(401)", "401") && has_number("401", "401")
+    assert !has_number("req_401", "401") && !has_number("14012", "401") && !has_number("a401b x401", "401")
+}
+
+test "running out of time says how long it was given" {
+    let s = preset("claude")?.settings
+    assert too_slow(s).message.contains("after 4 minutes")
+    s.timeout_s = 90
+    assert too_slow(s).message.contains("after 90 seconds")
+}
+
+test "a tool that can't start says what to do" {
+    assert not_started(preset("codex")?.settings, std.sys.IoKind.NotFound).message.contains("Codex isn't installed")
+    assert not_started(preset("custom")?.settings, std.sys.IoKind.NotFound).message.contains("full path")
+    assert not_started(preset("custom")?.settings, std.sys.IoKind.Invalid).message.contains("percent signs")
+}
+
+test "damaged or foreign settings count as no choice" {
+    for bad in ["", "{", "[]", "null", r#"{"kind":"cli"}"#, r#"{"kind":"other","preset":"x","label":"x","timeout_s":5}"#] {
+        assert read_settings(bad) == no_choice()
+    }
+    let s = read_settings(r#"{"kind":"cli","preset":"claude","label":"Claude Code","timeout_s":0}"#)
+    assert s.preset == "claude" && s.timeout_s == 240
+}
+
+test "settings that hold a key are recognised in every field" {
+    let key = "sk-ant-api03-abcdefghijklmnop"
+    let s = preset("openai")?.settings
+    assert !holds_key(s)
+    s.model = key.clone()
+    assert holds_key(s)
+    s = preset("openai")?.settings
+    s.key_env = "AIzaSyA1234567890abcdef"
+    assert holds_key(s)
+    s = preset("custom")?.settings
+    s.command = ["ask", "--key=$key"]
+    assert holds_key(s)
+    s.command = ["ask", "0123456789abcdef0123456789abcdef"]
+    assert holds_key(s)
+    s = preset("openai")?.settings
+    s.base_url = "https://me:secret@example.com/v1"
+    assert holds_key(s)
+}
+
+test "ordinary model names and paths are not mistaken for keys" {
+    for fine in ["claude-haiku-4-5-20251001", "hf.co/bartowski/Qwen3-Coder-30B-A3B-Instruct-1M-GGUF:Q4_K_M", "anthropic/claude-sonnet-5-5", "C:\\Users\\someone\\AppData\\Roaming\\npm\\claude.cmd", "ask-risk-task-runner-with-long-name", "ANTHROPIC_API_KEY"] {
+        assert !looks_like_key(fine)
+    }
+}
+
+test "without a connected AI, the answer says what to do" {
+    provide { std.sys.Host } {
+        let q = veinboard.Ask { system: "s", prompt: "p", schema: "" }
+        let none = ask(no_choice(), q, "") catch { veinboard.AiError { message } => message }
+        assert none.contains("Open the AI settings")
+        let app = preset("mcp")?.settings
+        let mcp = ask(app, q, "") catch { veinboard.AiError { message } => message }
+        assert mcp.contains("Open that app")
+    }
+}
+
+test "a saved choice comes back, and a key is refused" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/home/me")?
+        std.sys.Env.Test.set("HOME", "/home/me")
+        std.sys.Env.Test.set("USERPROFILE", "/home/me")
+        assert load() == no_choice()
+        let s = preset("codex")?.settings
+        save(s)?
+        assert load() == s
+        let bad = s.clone()
+        bad.command.push("sk-proj-abcdefghijklmnopqrstuvwxyz")
+        let refused = try { save(bad)?
+            false } catch { std.sys.IoError { path, kind } => kind is .Invalid && !path.contains("sk-") }
+        assert refused && load() == s
+        std.sys.write_text("/home/me/.veinboard/settings.json", "{oops")?
+        assert load() == no_choice()
+        save(s)?
+        assert load() == s
+        std.sys.Env.Test.unset("HOME")
+        std.sys.Env.Test.unset("USERPROFILE")
+        assert load() == no_choice()
+    }
+}
+
+@target(os: "windows")
+test "native: a real command answers in an empty folder" {
+    provide { std.sys.Host } {
+        let s = preset("custom")?.settings
+        s.command = ["findstr", "/R", "/C:^"]
+        let q = veinboard.Ask { system: "One é", prompt: "Two", schema: "" }
+        assert ask(s, q, "")?.replace("\r", "") == "One é\n\nTwo"
+        s.command = ["cmd", "/d", "/c", "dir /b & echo [%NO_COLOR%]"]
+        assert ask(s, q, "")? == "[1]"
+        s.command = ["cmd", "/d", "/c", "ping -n 20 127.0.0.1"]
+        s.timeout_s = 1
+        let slow = ask(s, q, "") catch { veinboard.AiError { message } => message }
+        assert slow.contains("still working after 1 second")
+        s.command = ["no-such-tool-for-veinboard"]
+        let missing = ask(s, q, "") catch { veinboard.AiError { message } => message }
+        assert missing.contains("isn't on this computer")
+    }
+}
+
+test "native: the whole list of presets is ready within two seconds" {
+    provide { std.sys.Host } {
+        let start = std.sys.Clock.now()
+        let all = presets()
+        let took = std.sys.Clock.now() - start
+        assert all.len() == 14
+        assert took < 2_500_000_000
+    }
+}

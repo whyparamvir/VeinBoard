@@ -1,0 +1,558 @@
+/// What code calls, by the names written in it, and which function of the project each name means.
+namespace veinboard.facts
+
+/// A call as written: `a.b.c(...)`, or `.c(...)` on a longer expression.
+priv struct Call {
+    /// "a.b.c", or just "c" when `loose`.
+    path: str
+    /// Made on something that isn't a plain name, such as `f(x).c()`.
+    loose: bool
+    /// First token of the path, and the token with its last name.
+    from: u64
+    leaf: u64
+    /// The bracket or brace the arguments start with, and the last token of the call.
+    open: u64
+    end: u64
+}
+
+/// What a signature says.
+priv struct Sig {
+    /// The path after `fn`.
+    name: str
+    fails: Vec<str>
+    /// Name of the type it gives back, without its arguments, or "".
+    gives: str
+    /// Parameter names and the names of their types.
+    params: Vec<(str, str)>
+}
+
+priv fn is_keyword(s: str) -> bool {
+    match s {
+        "let" | "if" | "else" | "for" | "in" | "while" | "loop" | "match" | "return" | "break" | "continue" | "try" | "catch" | "fail" | "assert" | "is" | "mut" | "move" | "view" | "defer" | "errdefer" | "provide" | "fn" => true,
+        _ => false,
+    }
+}
+
+priv fn is_upper(s: str) -> bool { s.len() > 0 && s.byte(0) >= 'A' && s.byte(0) <= 'Z' }
+
+priv fn is_name(code: Code, i: u64) -> bool { kind_of(code, i) == .Word && (!is_keyword(at(code, i)) || at(code, before(i)) == ".") }
+
+/// Whether a value can end at token `i`.
+priv fn ends_value(code: Code, i: u64) -> bool {
+    match kind_of(code, i) {
+        .Word => is_name(code, i),
+        .Number | .Close | .Unquote => true,
+        .Mark => at(code, i) == "?" && i > 0 && at(code, i - 1) != "=>",
+        _ => false,
+    }
+}
+
+/// A `.` that starts a new line's `.Some(x)` rather than carrying on the value before it.
+priv fn is_fresh_dot(code: Code, dot: u64) -> bool { is_first(code, dot) && is_upper(at(code, dot + 1)) }
+
+/// Whether token `i` begins a statement.
+priv fn starts_statement(code: Code, i: u64) -> bool {
+    let p = before(i)
+    if i == 0 { return true }
+    match at(code, p) { "{" | "$${" | ";" | "=>" => return true, _ => {} }
+    if !is_first(code, i) { return false }
+    let bare = match at(code, p) { "return" | "break" | "continue" => true, _ => false }
+    if !ends_value(code, p) && !bare { return false }
+    if kind_of(code, i) == .Close { return false }
+    match at(code, i) {
+        "." => is_upper(at(code, i + 1)),
+        // `-x` begins a statement, `- x` carries on the last one.
+        "-" | "|" | "&" => is_tight(code, i + 1),
+        "catch" | "else" | "is" | "??" | "?" | "&&" | "||" | "==" | "!=" | "<" | ">" | "<=" | ">=" | "=" | "+" | "*" | "/" | "%" | ".." | "..=" | "->" | "," => false,
+        _ => true,
+    }
+}
+
+/// Last token of the statement that token `i` is in, at the same depth.
+priv fn statement_end(code: Code, i: u64) -> u64 {
+    let last = i
+    let j = i
+    while j < code.tokens.len() {
+        let k = kind_of(code, j)
+        if j > i && (k == .Close || k == .Unquote || at(code, j) == "," || at(code, j) == ";" || starts_statement(code, j)) { return last }
+        last = if k == .Open || k == .Quote { std.num.max(mate(code, j), j) } else { j }
+        j = last + 1
+    }
+    last
+}
+
+/// For a `>` that closes type arguments, as in `decode<Step>(s)`, the name before the `<`.
+priv fn before_generics(code: Code, gt: u64) -> Option<u64> {
+    let depth: u64 = 0
+    let i = gt
+    while i > 0 && i < code.tokens.len() {
+        let t = at(code, i)
+        if t == ">" {
+            depth += 1
+        } else if t == "<" {
+            depth -= 1
+            if depth == 0 {
+                return if is_tight(code, i) && is_name(code, i - 1) { .Some(i - 1) } else { .None }
+            }
+        } else if kind_of(code, i) == .Close {
+            i = std.num.min(mate(code, i), i)
+        } else if kind_of(code, i) == .Mark && t != "." && t != "," && t != "->" && t != ";" {
+            return .None
+        }
+        i = before(i)
+    }
+    .None
+}
+
+/// The name being called when `open` starts its arguments, or `.None` for plain brackets.
+priv fn called_name(code: Code, open: u64) -> Option<u64> {
+    let p = before(open)
+    if at(code, open) == "(" && is_tight(code, open) {
+        if at(code, p) == ">" { return before_generics(code, p) }
+        if is_name(code, p) { return .Some(p) }
+    }
+    if at(code, open) == "{" && is_closure(code, open) && !is_first(code, open) {
+        // `f(a) { x => ... }` or `f { x => ... }`, but not `match f { x => ... }`.
+        if at(code, before(value_start(code, p))) == "match" { return .None }
+        if at(code, p) == ")" { return called_name(code, mate(code, p)) }
+        if at(code, p) == ">" { return before_generics(code, p) }
+        if is_name(code, p) && !is_upper(at(code, p)) { return .Some(p) }
+    }
+    .None
+}
+
+/// Whether the braces at `open` hold `x => ...` with nothing before the names.
+priv fn is_closure(code: Code, open: u64) -> bool {
+    let close = mate(code, open)
+    let i = open + 1
+    while i < close {
+        let t = at(code, i)
+        if t == "=>" { return at(code, before(open)) != "catch" }
+        if kind_of(code, i) == .Open {
+            i = std.num.max(mate(code, i), i)
+        } else if !(kind_of(code, i) == .Word || t == "," || t == ":" || t == "." || t == "<" || t == ">" || t == "->") || is_first(code, i) && i > open + 1 {
+            return false
+        }
+        i += 1
+    }
+    false
+}
+
+/// First token of the value that ends at `end`: the `a` of `a.b(c)?.d`.
+priv fn value_start(code: Code, end: u64) -> u64 {
+    let i = end
+    while i > 0 && i < code.tokens.len() {
+        let head = i
+        let k = kind_of(code, i)
+        if at(code, i) == "?" {
+            i -= 1
+            continue
+        }
+        if k == .Close || k == .Unquote {
+            let open = std.num.min(mate(code, i), i)
+            head = open
+            let p = before(open)
+            if at(code, open) == "{" {
+                let start = block_word(code, open)
+                if start < open { return start }
+                if ends_value(code, p) && !is_first(code, open) {
+                    i = p
+                    continue
+                }
+                if at(code, p) == ">" && before_generics(code, p) is .Some(n) {
+                    i = n
+                    continue
+                }
+            } else if k == .Close && is_tight(code, open) {
+                if at(code, p) == ">" && before_generics(code, p) is .Some(n) {
+                    i = n
+                    continue
+                }
+                if ends_value(code, p) {
+                    i = p
+                    continue
+                }
+            }
+        }
+        let dot = before(head)
+        if at(code, dot) != "." { return head }
+        if dot == 0 || is_fresh_dot(code, dot) || !ends_value(code, dot - 1) { return dot }
+        i = dot - 1
+    }
+    i
+}
+
+/// For a brace that belongs to `try`, `if`, `match` and the like, the word it starts with. Otherwise
+/// `open` itself.
+priv fn block_word(code: Code, open: u64) -> u64 {
+    let i = before(open)
+    while i < code.tokens.len() {
+        let t = at(code, i)
+        let k = kind_of(code, i)
+        if k == .Word && is_keyword(t) && at(code, before(i)) != "." {
+            match t {
+                "try" | "if" | "while" | "for" | "loop" | "match" | "provide" => {
+                    // `else if` goes back to the first `if`.
+                    if t == "if" && at(code, before(i)) == "else" { return block_word(code, i - 1) }
+                    return i
+                },
+                "else" | "catch" => {
+                    if kind_of(code, before(i)) == .Close { return block_word(code, std.num.min(mate(code, i - 1), i - 1)) }
+                    return i
+                },
+                "in" | "is" | "mut" | "move" => {},
+                _ => return open,
+            }
+        }
+        if k == .Close || k == .Unquote {
+            i = std.num.min(mate(code, i), i)
+        } else if k == .Open || k == .Quote || t == "=" || t == ";" || t == "=>" || t == "," || t == "{" {
+            return open
+        }
+        if starts_statement(code, i) { return open }
+        i = before(i)
+    }
+    open
+}
+
+/// Last token of the value that begins at `start`: the `d` of `a.b(c)?.d`.
+priv fn value_end(code: Code, start: u64) -> u64 {
+    let i = start
+    while at(code, i) == "-" || at(code, i) == "!" { i += 1 }
+    if at(code, i) == "." { i += 1 }
+    let last = std.num.max(mate(code, i), i)
+    while last + 1 < code.tokens.len() {
+        let n = last + 1
+        let t = at(code, n)
+        if t == "." && !is_fresh_dot(code, n) {
+            last = n + 1
+        } else if (t == "(" || t == "[") && is_tight(code, n) && ends_value(code, last) {
+            last = std.num.max(mate(code, n), n)
+        } else if t == "?" {
+            last = n
+        } else {
+            break
+        }
+    }
+    last
+}
+
+/// The call whose arguments start at `open`.
+priv fn call_at(code: Code, open: u64) -> Option<Call> {
+    let .Some(leaf) = called_name(code, open) else { return .None }
+    let from = leaf
+    while at(code, before(from)) == "." && !is_fresh_dot(code, from - 1) {
+        let p = before(from - 1)
+        if !(is_name(code, p) || kind_of(code, p) == .Number) { break }
+        from = p
+    }
+    let loose = false
+    if at(code, before(from)) == "." {
+        // `.Some(x)` builds a value; it isn't a call.
+        if is_fresh_dot(code, from - 1) || !ends_value(code, before(from - 1)) { return .None }
+        loose = true
+        from = leaf
+    }
+    let path = ""
+    for i in from..(leaf + 1) { path.push(at(code, i)) }
+    // `f(a) { x => ... }` ends with the closure.
+    let end = mate(code, open)
+    if at(code, end + 1) == "{" && called_name(code, end + 1) is .Some(_) { end = mate(code, end + 1) }
+    .Some(Call { path, loose, from, leaf, open, end })
+}
+
+/// The call a value ends with, when it ends with one.
+priv fn call_ending(code: Code, end: u64) -> Option<Call> {
+    if kind_of(code, end) != .Close || at(code, end) == "]" { return .None }
+    let open = mate(code, end)
+    if at(code, open) == "{" && block_word(code, open) < open { return .None }
+    if at(code, open) == "{" && at(code, before(open)) == ")" { return call_at(code, mate(code, open - 1)) }
+    call_at(code, open)
+}
+
+/// Every call in the body, in the order the code makes them.
+priv fn calls_in(code: Code) -> Vec<Call> {
+    let out: Vec<Call> = []
+    for i in inside(code) {
+        if kind_of(code, i) != .Open { continue }
+        // A closure after arguments is part of the call those arguments made.
+        if at(code, i) == "{" && at(code, before(i)) == ")" { continue }
+        if call_at(code, i) is .Some(c) { out.push(c.clone()) }
+    }
+    out.sort_by { a, b => a.end.cmp(b.end) }
+    out
+}
+
+/// The tokens between the body's braces.
+priv fn inside(code: Code) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i = code.open + 1
+    while i < code.close {
+        out.push(i)
+        i += 1
+    }
+    out
+}
+
+/// The dotted name that starts at token `i`.
+priv fn path_from(code: Code, i: u64) -> str {
+    let out = at(code, i).to_owned()
+    let j = i
+    while at(code, j + 1) == "." && kind_of(code, j + 2) == .Word {
+        out.push(".")
+        out.push(at(code, j + 2))
+        j += 2
+    }
+    out
+}
+
+/// The name of the type written from token `i`, without `view`, `mut` or its arguments.
+priv fn type_from(code: Code, i: u64) -> str {
+    let j = i
+    while at(code, j) == "view" || at(code, j) == "mut" || at(code, j) == "move" { j += 1 }
+    if kind_of(code, j) == .Word { path_from(code, j) } else { at(code, j).to_owned() }
+}
+
+priv fn read_sig(text: str) -> Sig {
+    let sig = Sig { name: "", fails: [], gives: "", params: [] }
+    let code = Code { text: text.clone(), tokens: split(text, 1), open: 0, close: 0 }
+    let i: u64 = 0
+    while i < code.tokens.len() && !(at(code, i) == "fn" && kind_of(code, i) == .Word) { i += 1 }
+    sig.name = path_from(code, i + 1)
+    let seen = false
+    while i < code.tokens.len() {
+        let t = at(code, i)
+        if t == "(" && !seen {
+            seen = true
+            sig.params = params_in(code, i)
+        } else if t == "->" && seen && sig.gives.is_empty() {
+            sig.gives = type_from(code, i + 1)
+        } else if t == "fails" && kind_of(code, i) == .Word {
+            if at(code, i + 1) == "{" {
+                let close = mate(code, i + 1)
+                for j in (i + 2)..std.num.max(close, i + 2) {
+                    if kind_of(code, j) == .Word && at(code, before(j)) != "." { sig.fails.push(path_from(code, j)) }
+                }
+            } else {
+                sig.fails.push(path_from(code, i + 1))
+            }
+        }
+        i = if kind_of(code, i) == .Open { std.num.max(mate(code, i), i) + 1 } else { i + 1 }
+    }
+    sig
+}
+
+priv fn params_in(code: Code, open: u64) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let i = open + 1
+    while i < mate(code, open) {
+        if at(code, i) == ":" && kind_of(code, before(i)) == .Word && out.len() <= i {
+            out.push((at(code, i - 1).to_owned(), type_from(code, i + 1)))
+            // Skip to the next parameter, past any commas in the type.
+            let deep: u64 = 0
+            while i < mate(code, open) && !(at(code, i) == "," && deep == 0) {
+                if at(code, i) == "<" { deep += 1 }
+                if at(code, i) == ">" && deep > 0 { deep -= 1 }
+                i = if kind_of(code, i) == .Open { std.num.max(mate(code, i), i) + 1 } else { i + 1 }
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+/// Names bound inside a function, with the name of their type where it's written, or "".
+priv fn locals_in(code: Code, sig: Sig) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for p in sig.params { out.insert(p.0.clone(), p.1.clone()) }
+    for i in inside(code) {
+        let t = at(code, i)
+        let word = kind_of(code, i) == .Word
+        if word && t == "let" {
+            let stop = i + 1
+            while stop < code.close && at(code, stop) != "=" && !starts_statement(code, stop) { stop += 1 }
+            let named = i + 1
+            if at(code, named) == "assert" { named += 1 }
+            let type = ""
+            let names = stop
+            if at(code, named + 1) == ":" {
+                type = type_from(code, named + 2)
+                names = named + 1
+            } else if at(code, named + 1) == "=" && is_upper(leaf_of(path_from(code, stop + 1))) && at(code, value_end(code, stop + 1) + 1) == "{" {
+                // `let x = Line { ... }`
+                type = path_from(code, stop + 1)
+            }
+            bind(mut out, code, named, names, type)
+        } else if word && (t == "for" || t == "is") {
+            let stop = i + 1
+            while stop < code.close && at(code, stop) != "in" && at(code, stop) != "{" && at(code, stop) != "&&" && at(code, stop) != "||" { stop += 1 }
+            bind(mut out, code, i + 1, stop, "")
+        } else if t == "=>" {
+            bind(mut out, code, pattern_start(code, i), i, "")
+        }
+    }
+    out
+}
+
+/// Adds the lowercase names in a pattern. A name bound twice with different types has no known type.
+priv fn bind(mut out: Map<str, str>, code: Code, from: u64, to: u64, type: str) {
+    for i in from..std.num.max(from, to) {
+        let t = at(code, i)
+        if !is_name(code, i) || is_upper(t) || at(code, before(i)) == "." || at(code, i + 1) == "." { continue }
+        let known = out.lookup(t) ?? type
+        out.insert(t.to_owned(), if known == type { type.clone() } else { "" })
+    }
+}
+
+/// First token of the pattern or names in front of the `=>` at `arrow`.
+priv fn pattern_start(code: Code, arrow: u64) -> u64 {
+    let i = before(arrow)
+    while i < code.tokens.len() {
+        let k = kind_of(code, i)
+        let t = at(code, i)
+        if k == .Open || k == .Quote || t == "=>" { return i + 1 }
+        if k == .Close || k == .Unquote { i = std.num.min(mate(code, i), i) }
+        let p = before(i)
+        // Commas separate arms, but also the names of a closure, which sit on one line.
+        if at(code, p) == "," && ends_arm(code, p) { return i }
+        if is_first(code, i) && at(code, i) != "|" && at(code, p) != "|" && at(code, i) != "if" && at(code, p) != "," { return i }
+        i = p
+    }
+    0
+}
+
+/// Whether the comma at `comma` ends an arm of a `match` or `catch`.
+priv fn ends_arm(code: Code, comma: u64) -> bool {
+    let i = before(comma)
+    while i < code.tokens.len() {
+        let k = kind_of(code, i)
+        if at(code, i) == "=>" { return true }
+        if k == .Open || k == .Quote { return false }
+        if k == .Close || k == .Unquote { i = std.num.min(mate(code, i), i) }
+        i = before(i)
+    }
+    false
+}
+
+priv fn leaf_of(path: str) -> str {
+    let parts = path.split(".")
+    if parts.len() == 0 { "" } else { parts[parts.len() - 1].clone() }
+}
+
+/// Functions of the project by id and by last name.
+priv struct Index {
+    ids: Map<str, u64>
+    leaves: Map<str, Vec<u64>>
+}
+
+priv fn index_of(funcs: Vec<veinboard.Func>) -> Index {
+    let ids: Map<str, u64> = Map.new()
+    let leaves: Map<str, Vec<u64>> = Map.new()
+    for i in 0..funcs.len() {
+        let f = funcs[i]
+        if !ids.contains(f.id) { ids.insert(f.id.clone(), i) }
+        if f.is_test { continue }
+        leaves.push_entry(leaf_of(f.id), i)
+    }
+    Index { ids, leaves }
+}
+
+/// The parts of an id that name the type, layer or service it belongs to: ["Fs", "Live"] in
+/// "app.Fs.Live.read".
+priv fn owners(id: str) -> Vec<str> {
+    let parts = id.split(".")
+    let out: Vec<str> = []
+    for i in 0..parts.len() {
+        if i + 1 < parts.len() && (is_upper(parts[i]) || out.len() > 0) { out.push(parts[i].clone()) }
+    }
+    out
+}
+
+/// Where names written in `func` are looked up first: its namespace.
+priv fn homes(func: veinboard.Func) -> Vec<str> {
+    let parts = func.id.split(".")
+    let out: Vec<str> = []
+    let home = ""
+    for i in 0..parts.len() {
+        if i + 1 == parts.len() || is_upper(parts[i]) { break }
+        if i > 0 { home.push(".") }
+        home.push(parts[i])
+        // A test's title may hold dots, so its namespace is any of these.
+        if func.is_test { out.push(home.clone()) }
+    }
+    if !func.is_test { out.push(home) }
+    out.reverse()
+    out
+}
+
+/// The project function that `path`, written in `func`, stands for. `loose` means it was called on
+/// something without a plain name.
+priv fn resolve(index: Index, funcs: Vec<veinboard.Func>, func: veinboard.Func, path: str, loose: bool, locals: Map<str, str>) -> Option<u64> {
+    let parts = path.split(".")
+    if !loose {
+        let local = locals.contains(parts[0])
+        if parts.len() == 1 && local { return .None }
+        if !local {
+            if index.ids.lookup(path) is .Some(i) && !funcs[i].is_test { return .Some(i) }
+            for home in homes(func) {
+                if index.ids.lookup("$home.$path") is .Some(i) && !funcs[i].is_test { return .Some(i) }
+            }
+        }
+        if parts.len() == 1 || parts[0] == "std" { return .None }
+    }
+    // A method: the owner is the type of what it's called on, or is written before the name.
+    let owner = ""
+    if !loose {
+        let head = parts[parts.len() - 2].clone()
+        let mine = owners(func.id)
+        if head == "self" || head == "Self" {
+            owner = if mine.len() > 0 { mine[0].clone() } else { "" }
+        } else if is_upper(head) && !locals.contains(head) && has_lower(head) {
+            owner = head
+        } else if parts.len() == 2 && locals.lookup(head) is .Some(type) {
+            owner = leaf_of(type)
+        } else if !locals.contains(parts[0]) && !is_upper(parts[0]) && parts[0] != "self" {
+            // Another package's function.
+            return .None
+        }
+    }
+    let found: Vec<u64> = []
+    if index.leaves.get_view(parts[parts.len() - 1]) is .Some(same) {
+        for i in same {
+            let own = owners(funcs[i].id)
+            if own.len() == 0 { continue }
+            // `Greeter.greet` with only one layer behind it is that layer's `greet`.
+            if owner.is_empty() || own.contains(owner) { found.push(i) }
+        }
+    }
+    if found.len() == 1 { .Some(found[0]) } else { .None }
+}
+
+priv fn has_lower(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) >= 'a' && s.byte(i) <= 'z' { return true } }
+    false
+}
+
+/// Functions of the project that `func` calls or hands to something else to call, in order.
+priv fn callees(index: Index, funcs: Vec<veinboard.Func>, func: veinboard.Func) -> Vec<u64> {
+    let code = read_code(func.source, func.line)
+    let locals = locals_in(code, read_sig(func.signature))
+    let found: Vec<(u64, u64)> = []
+    for c in calls_in(code) {
+        if resolve(index, funcs, func, c.path, c.loose, locals) is .Some(i) { found.push((c.end, i)) }
+    }
+    for i in inside(code) {
+        // A function passed by name: `xs.map(parse)`.
+        if !is_name(code, i) || at(code, before(i)) == "." { continue }
+        let path = path_from(code, i)
+        let next = at(code, i + 2 * path.split(".").len() - 1)
+        let prev = at(code, before(i))
+        if (prev == "(" || prev == ",") && (next == ")" || next == ",") {
+            if resolve(index, funcs, func, path, false, locals) is .Some(j) { found.push((i, j)) }
+        }
+    }
+    found.sort()
+    let out: Vec<u64> = []
+    for f in found { if !out.contains(f.1) { out.push(f.1) } }
+    out
+}

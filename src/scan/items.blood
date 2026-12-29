@@ -1,0 +1,325 @@
+/// Finds the functions and tests in one file, from its words and marks.
+namespace veinboard.scan.items
+
+/// What one file holds. Ids may repeat here; `veinboard.scan` tells them apart.
+pub struct File {
+    pub funcs: Vec<veinboard.Func>
+    /// Indexes into `funcs` of the ones a program can start in.
+    pub mains: Vec<u64>
+    pub problem: Option<veinboard.Problem>
+}
+
+/// Why reading stopped: the token at `at` is a bracket without a partner.
+@derive(Copy)
+priv struct Unpaired { at: u64 }
+
+/// Where a function's body opens, or where to go on when it has none.
+@derive(Copy)
+priv enum Head {
+    Body { open: u64 }
+    Bare { next: u64 }
+}
+
+/// What the reader has gathered on its way to the next item.
+priv struct Place {
+    /// The namespace.
+    within: str
+    /// The layer, impl, service or trait it is inside, and the token of its opening bracket.
+    owner: Option<str>
+    owner_open: u64
+    doc: Vec<str>
+    /// The token of a `pub` or `priv` just before the item.
+    shown: Option<u64>
+}
+
+pub fn read(file: str, text: str) -> File {
+    let c = veinboard.scan.lex.tokens(text)
+    let lines = c.text.split("\n")
+    let out = File { funcs: [], mains: [], problem: .None }
+    let stopped = try {
+        collect(c, file, lines, mut out)?
+        Option<u64>.None
+    } catch { Unpaired { at } => .Some(at) }
+    let found: Option<(u64, str)> = if c.open_quote is .Some(line) {
+        .Some((line, "The quoted text that starts on this line never ends, so the rest of this file was not read."))
+    } else if stopped is .Some(at) {
+        let words = if is_mark(c, at, '}') {
+            "The closing bracket on this line has no opening one, so the rest of this file was not read."
+        } else {
+            "A bracket opened on this line is never closed, so some of this file was not read."
+        }
+        .Some((c.all[at].line, words))
+    } else { .None }
+    if found is .Some(p) {
+        out.problem = .Some(veinboard.Problem { file: file.clone(), line: p.0, message: p.1.clone() })
+    }
+    out
+}
+
+/// The `entry:` a `package.blood` names, or "".
+pub fn entry(manifest: str) -> str {
+    let c = veinboard.scan.lex.tokens(manifest)
+    let depth: u64 = 0
+    for i in 0..c.all.len() {
+        if is_mark(c, i, '{') { depth += 1 }
+        if is_mark(c, i, '}') && depth > 0 { depth -= 1 }
+        if depth == 1 && word(c, i) == "entry" && is_mark(c, i + 1, ':') && is_text(c, i + 2) {
+            return veinboard.scan.lex.unquoted(spelling(c, i + 2))
+        }
+    }
+    ""
+}
+
+/// Walks the items of the file. Anything that is not a function, a test or something that holds them
+/// is stepped over, brackets and all.
+priv fn collect(c: veinboard.scan.lex.Tokens, file: str, lines: Vec<str>, mut out: File) fails { Unpaired } {
+    let here = Place { within: "", owner: .None, owner_open: 0, doc: [], shown: .None }
+    let i: u64 = 0
+    while i < c.all.len() {
+        let t = c.all[i]
+        let w = word(c, i)
+        // Docs, attributes and `pub` belong to the item after them.
+        if t.kind == .Doc {
+            here.doc.push(doc_text(spelling(c, i)))
+            i += 1
+            continue
+        }
+        if t.mark == '@' {
+            i = after_attribute(c, i)?
+            continue
+        }
+        if w == "pub" || w == "priv" {
+            here.shown = .Some(i)
+            i += 1
+            continue
+        }
+        if starts_function(c, i) || starts_test(c, i) {
+            i = match head(c, i)? {
+                .Body { open } => {
+                    let end = after_group(c, open)?
+                    if starts_function(c, i) && here.owner is .None && path(c, i + 1).0 == "main" {
+                        out.mains.push(out.funcs.len())
+                    }
+                    out.funcs.push(function(c, file, lines, here, i, open, end - 1))
+                    end
+                }
+                .Bare { next } => next
+            }
+        } else if w == "namespace" && is_word(c, i + 1) && here.owner is .None {
+            let (name, next) = path(c, i + 1)
+            here.within = name
+            i = next
+        } else if here.owner is .None && is_word(c, i + 1) && is_one_of(w, ["struct", "enum", "type", "const", "bundle"]) {
+            // Step over the name too, which could be a word like `layer`.
+            i = path(c, i + 1).1
+        } else if here.owner is .None && holder(c, i)? is .Some(h) {
+            here.owner = .Some(h.0.clone())
+            here.owner_open = h.1
+            i = h.1 + 1
+        } else if t.mark == '}' {
+            if here.owner is .None { fail Unpaired { at: i } }
+            here.owner = .None
+            i += 1
+        } else if t.mark == '{' || t.mark == '(' || t.mark == '[' {
+            i = after_group(c, i)?
+        } else {
+            i += 1
+        }
+        here.doc = []
+        here.shown = .None
+    }
+    if here.owner is .Some(_) { fail Unpaired { at: here.owner_open } }
+}
+
+/// The function or test whose `fn` or `test` is token `at`, with its body from `open` to `close`.
+priv fn function(c: veinboard.scan.lex.Tokens, file: str, lines: Vec<str>, here: Place, at: u64, open: u64, close: u64) -> veinboard.Func {
+    let is_test = starts_test(c, at)
+    let name = if is_test { veinboard.scan.lex.unquoted(spelling(c, at + 1)) } else { path(c, at + 1).0 }
+    let id = here.within.clone()
+    if is_test {
+        id.push(".test:")
+    } else {
+        if here.owner is .Some(owner) { id.push(".$owner") }
+        id.push(".")
+    }
+    id.push(name)
+    if id.starts_with(".") { id = id[1..].clone() }
+    let line = c.all[at].line
+    let end_line = c.all[close].line
+    let source: Vec<str> = []
+    for n in line - 1..end_line {
+        source.push(std.text.strip_suffix(lines[n], "\r") ?? lines[n].clone())
+    }
+    let from = here.shown ?? at
+    veinboard.Func {
+        id, name, file: file.clone(), line, end_line,
+        doc: std.text.join(here.doc, "\n"),
+        signature: one_line(c, from, open),
+        source, is_test,
+    }
+}
+
+/// Reads from `fn` or `test` to the body. What stands between can hold brackets of its own:
+/// parameters, `needs {..}`, `fails {..}` and `from {..}` before any condition, `ensures {..}`,
+/// a test's `provide {..}`, and conditions with `if` or `match`.
+priv fn head(c: veinboard.scan.lex.Tokens, at: u64) -> Head fails { Unpaired } {
+    let i = if starts_function(c, at) { path(c, at + 1).1 } else { at + 2 }
+    // Docs met on the way belong to the next item if this one turns out to have no body.
+    let doc: Option<u64> = .None
+    let branches: u64 = 0
+    let conditions = false
+    while i < c.all.len() {
+        let t = c.all[i]
+        let w = word(c, i)
+        if t.mark == '{' {
+            if branches == 0 { return .Body { open: i } }
+            branches -= 1
+            i = after_group(c, i)?
+        } else if t.mark == '(' || t.mark == '[' {
+            i = after_group(c, i)?
+        } else if is_mark(c, i + 1, '{') && (w == "ensures" || w == "else" || (!conditions && is_one_of(w, ["needs", "fails", "from", "provide"]))) {
+            i = after_group(c, i + 1)?
+        } else if t.mark == ';' || t.mark == '=' || t.mark == '}' || (t.first && starts_item(c, i)) {
+            break
+        } else {
+            if t.kind == .Doc && doc is .None { doc = .Some(i) }
+            if w == "if" || w == "match" { branches += 1 }
+            if w == "requires" || w == "ensures" { conditions = true }
+            i += 1
+        }
+    }
+    .Bare { next: doc ?? i }
+}
+
+/// The name of the layer, impl, service or trait that starts at `at` and the token that opens it.
+priv fn holder(c: veinboard.scan.lex.Tokens, at: u64) -> Option<(str, u64)> fails { Unpaired } {
+    let w = word(c, at)
+    let is_impl = w == "impl" && (is_word(c, at + 1) || is_mark(c, at + 1, '<') || is_mark(c, at + 1, '('))
+    if !is_impl && !(is_word(c, at + 1) && is_one_of(w, ["layer", "service", "trait"])) { return .None }
+    let (name, i) = if is_impl { ("", at + 1) } else { path(c, at + 1) }
+    // `layer A = { B }` only names other layers, and `impl A for B;` holds nothing.
+    if is_mark(c, i, '=') { return .None }
+    let target = i
+    while i < c.all.len() {
+        let w = word(c, i)
+        if is_mark(c, i, '{') {
+            return .Some((if is_impl { target_name(c, target, i) } else { name.clone() }, i))
+        }
+        if is_mark(c, i, ';') || (c.all[i].first && starts_item(c, i)) { return .None }
+        if is_impl && w == "for" { target = i + 1 }
+        i = if is_mark(c, i, '(') || is_mark(c, i, '[') {
+            after_group(c, i)?
+        } else if is_mark(c, i + 1, '{') && (w == "needs" || w == "fails") {
+            after_group(c, i + 1)?
+        } else {
+            i + 1
+        }
+    }
+    .None
+}
+
+/// The type an `impl` is for: `Point` for `Point<T>`, and other forms such as `[u8; 4]` as written.
+priv fn target_name(c: veinboard.scan.lex.Tokens, from: u64, open: u64) -> str {
+    let (name, next) = path(c, from)
+    if next > from && (next == open || is_mark(c, next, '<')) { name } else { one_line(c, from, open) }
+}
+
+/// The token after `@name` or `@name(..)`.
+priv fn after_attribute(c: veinboard.scan.lex.Tokens, at: u64) -> u64 fails { Unpaired } {
+    let i = at + 1
+    if is_mark(c, i, '#') { i += 1 }
+    i = path(c, i).1
+    if is_mark(c, i, '(') { after_group(c, i)? } else { i }
+}
+
+/// The token after the bracket that closes the one at `open`.
+priv fn after_group(c: veinboard.scan.lex.Tokens, open: u64) -> u64 fails { Unpaired } {
+    let opens = c.all[open].mark
+    let closes: u8 = match opens {
+        '(' => ')'
+        '[' => ']'
+        _ => '}'
+    }
+    let depth: u64 = 0
+    for i in open..c.all.len() {
+        if c.all[i].mark == opens { depth += 1 }
+        if c.all[i].mark == closes {
+            depth -= 1
+            if depth == 0 { return i + 1 }
+        }
+    }
+    fail Unpaired { at: open }
+}
+
+/// A dotted name that starts at `at`, and the token after it.
+priv fn path(c: veinboard.scan.lex.Tokens, at: u64) -> (str, u64) {
+    if !is_word(c, at) { return ("", at) }
+    let name = spelling(c, at).to_owned()
+    let i = at + 1
+    while is_mark(c, i, '.') && is_word(c, i + 1) {
+        name.push(".${spelling(c, i + 1)}")
+        i += 2
+    }
+    (name, i)
+}
+
+/// `fn` with a name. Without one it is a type, such as `fn(u64) -> u64`.
+priv fn starts_function(c: veinboard.scan.lex.Tokens, at: u64) -> bool { word(c, at) == "fn" && is_word(c, at + 1) }
+
+/// `prop` is a test that runs on many random inputs.
+priv fn starts_test(c: veinboard.scan.lex.Tokens, at: u64) -> bool {
+    let w = word(c, at)
+    (w == "test" || w == "prop") && is_text(c, at + 1)
+}
+
+/// Whether an item or member can start here, judging by its first word.
+priv fn starts_item(c: veinboard.scan.lex.Tokens, at: u64) -> bool {
+    if is_mark(c, at, '@') || (is_mark(c, at, '.') && is_mark(c, at + 1, '.')) { return true }
+    if starts_function(c, at) || starts_test(c, at) { return true }
+    let words = [
+        "pub", "priv", "let", "const", "defer", "errdefer", "namespace", "struct", "enum", "type",
+        "bundle", "linear", "layer", "service", "shareable", "extern", "trait", "impl",
+    ]
+    is_word(c, at + 1) && is_one_of(word(c, at), words)
+}
+
+/// Tokens `from..to` on one line, without comments and without the comma that ends a list written
+/// over several lines.
+priv fn one_line(c: veinboard.scan.lex.Tokens, from: u64, to: u64) -> str {
+    let out = ""
+    let last: Option<u64> = .None
+    for i in from..to {
+        let t = c.all[i]
+        if t.kind == .Doc { continue }
+        if last is .Some(p) {
+            let closes = t.mark == ')' || t.mark == ']'
+            if t.first && (closes || t.mark == '}') && c.all[p].mark == ',' { out = out[0..out.len() - 1].clone() }
+            let opened = c.all[p].mark == '(' || c.all[p].mark == '['
+            if c.all[p].hi < t.lo && !closes && !opened { out.push(" ") }
+        }
+        out.push(spelling(c, i))
+        last = .Some(i)
+    }
+    out.replace("\r", "").replace("\n", " ")
+}
+
+priv fn doc_text(written: str) -> str {
+    let text = std.text.trim_end(written[3..])
+    std.text.strip_prefix(text, " ") ?? text
+}
+
+priv fn is_one_of(w: str, words: [str]) -> bool {
+    for x in words { if x == w { return true } }
+    false
+}
+
+priv fn spelling(c: veinboard.scan.lex.Tokens, at: u64) -> view str { c.text[c.all[at].lo..c.all[at].hi] }
+
+/// The word at `at`, or "" when something else stands there.
+priv fn word(c: veinboard.scan.lex.Tokens, at: u64) -> view str { if is_word(c, at) { spelling(c, at) } else { "" } }
+
+priv fn is_word(c: veinboard.scan.lex.Tokens, at: u64) -> bool { at < c.all.len() && c.all[at].kind == .Word }
+
+priv fn is_text(c: veinboard.scan.lex.Tokens, at: u64) -> bool { at < c.all.len() && c.all[at].kind == .Text }
+
+priv fn is_mark(c: veinboard.scan.lex.Tokens, at: u64, mark: u8) -> bool { at < c.all.len() && c.all[at].mark == mark }

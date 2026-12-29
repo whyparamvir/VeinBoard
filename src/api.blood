@@ -1,0 +1,144 @@
+/// Talks to AIs over the web, or to one running on this computer, through `curl`. Blood's own HTTPS
+/// is unaudited, and people's API keys go through here.
+namespace veinboard.api
+
+/// Puts `q` to the AI in `settings` and returns its reply text. `key` is an API key held in memory,
+/// or "" to use the one in the environment variable `settings.key_env` names.
+pub fn ask(settings: veinboard.Settings, q: veinboard.Ask, key: str) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { veinboard.AiError } {
+    let s = server(settings, key_for(settings, key)?)?
+    if s.model.is_empty() {
+        let list = send(s, list_models(s))?
+        s.model = pick_model(s, list)?
+    }
+    let turn = first_turn(q)
+    loop {
+        let reply = send(s, question(s, q, turn.format))?
+        match move judge(s, turn, reply)? {
+            .Answer(text) => { return text }
+            .Again { next, wait } => {
+                if wait { pause() }
+                turn = next
+            }
+        }
+    }
+}
+
+/// How strictly the reply's shape is asked for. Not every server knows the stricter ways.
+@derive(Copy, Eq)
+priv enum Format { Schema, Object, Plain }
+
+/// Where a question stands. A question is sent again at most once for trouble on the other side
+/// (`retried`), and once for each looser `format`.
+@derive(Copy, Eq)
+priv struct Turn { format: Format, retried: bool }
+
+/// What to do after a reply.
+priv enum Next { Answer { text: str }, Again { next: Turn, wait: bool } }
+
+priv fn first_turn(q: veinboard.Ask) -> Turn {
+    Turn { format: if q.schema.trim().is_empty() { .Plain } else { .Schema }, retried: false }
+}
+
+/// Reads a reply: the answer, a reason to ask again, or an explanation for the person.
+priv fn judge(s: Server, turn: Turn, reply: Reply) -> Next fails { veinboard.AiError } {
+    let status = real_status(reply)
+    if status >= 200 && status < 300 {
+        let doc = std.json.Doc.parse(reply.body) catch { std.json.Bad { .. } => fail unreadable(s) }
+        let root = doc.root()
+        if s.style is .Anthropic {
+            // The request was fine, so the same one can succeed.
+            if text_of(root, "stop_reason") == "schema_enforcement_failed" && !turn.retried {
+                return .Again { next: Turn { retried: true, ..turn }, wait: false }
+            }
+            return .Answer(read_anthropic(s, root)?)
+        }
+        return .Answer(read_openai(s, root)?)
+    }
+    if (status == 400 || status == 422) && turn.format != .Plain && blames_format(reply.body) {
+        return .Again { next: Turn { format: looser(s.style, turn.format), ..turn }, wait: false }
+    }
+    if is_passing(status) && !turn.retried {
+        return .Again { next: Turn { retried: true, ..turn }, wait: true }
+    }
+    fail trouble(s, status, reply.body)
+}
+
+/// Whether trouble like this often goes away by itself.
+priv fn is_passing(status: u64) -> bool { status == 408 || status >= 500 }
+
+priv fn looser(style: Style, format: Format) -> Format {
+    if format is .Schema && style is .OpenAi { .Object } else { .Plain }
+}
+
+/// Whether a server's complaint is about the shape it was asked for.
+priv fn blames_format(body: str) -> bool {
+    let low = std.text.ascii_lower_str(body)
+    low.contains("response_format") || low.contains("schema") || low.contains("output_config")
+}
+
+/// The AI to talk to, checked and tidied up from the settings.
+priv struct Server {
+    /// As shown to people, able to start a sentence.
+    name: str
+    style: Style
+    /// Without a slash at the end.
+    base: str
+    address: Address
+    /// "" when none is needed.
+    key: str
+    /// "" until one is picked.
+    model: str
+    seconds: u64
+}
+
+@derive(Copy, Eq)
+priv enum Style { OpenAi, Anthropic }
+
+priv const DEFAULT_SECONDS: u64 = 240
+
+priv const MOST_SECONDS: u64 = 3600
+
+priv fn server(settings: veinboard.Settings, key: str) -> Server fails { veinboard.AiError } {
+    let name = if settings.label.trim().is_empty() { "Your AI" } else { settings.label.trim() }
+    let style: Style = .OpenAi
+    if settings.style == "anthropic" { style = .Anthropic } else if settings.style != "openai" {
+        fail veinboard.AiError { message: "The settings for $name are incomplete. Choose your AI again." }
+    }
+    let base = tidy_base(style, settings.base_url)
+    let address = check_address(name, base)?
+    check_key(name, key)?
+    let model = settings.model.trim()
+    if model.is_empty() && style is .Anthropic { model = ANTHROPIC_MODEL }
+    let seconds = if settings.timeout_s == 0 { DEFAULT_SECONDS } else { std.num.min(settings.timeout_s, MOST_SECONDS) }
+    Server { name, style, base, address, key: key.clone(), model, seconds }
+}
+
+/// The address requests are added to. People often paste the whole address of a request.
+priv fn tidy_base(style: Style, base_url: str) -> str {
+    let ends: Vec<str> = if style is .Anthropic { ["/messages", "/v1"] } else { ["/chat/completions"] }
+    let base = without_slash(base_url.trim())
+    if base.is_empty() && style is .Anthropic { return ANTHROPIC_URL.clone() }
+    for e in ends {
+        if base.ends_with(e) { base = without_slash(base[..base.len() - e.len()]).clone() }
+    }
+    base
+}
+
+priv fn without_slash(text: str) -> str {
+    let end = std.text.rskip_bytes(text, text.len()) { b => b == '/' }
+    text[..end].clone()
+}
+
+/// The key to use: the one given, else the one in the environment, else none.
+priv fn key_for(settings: veinboard.Settings, key: str) -> str needs { std.sys.Env } fails { veinboard.AiError } {
+    if !key.is_empty() { return key.clone() }
+    let name = settings.key_env.trim()
+    if name.is_empty() { return "" }
+    let found = std.sys.Env.var(name) ?? ""
+    if found.trim().is_empty() { fail no_key(settings.label, name) }
+    found
+}
+
+priv fn question(s: Server, q: veinboard.Ask, format: Format) -> Request {
+    if s.style is .Anthropic { ask_anthropic(s, q, format) } else { ask_openai(s, q, format) }
+}

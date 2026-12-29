@@ -1,0 +1,170 @@
+/// The command line.
+namespace veinboard
+
+const HELP: str = """
+    VeinBoard explains what a Blood program does, in human language.
+
+      veinboard                           open the board for the program in this folder
+      veinboard <folder>                  open the board for a program elsewhere
+      veinboard <folder> --port 7373      use this port
+      veinboard <folder> --no-open        don't open the browser
+      veinboard explain <folder> [part]   explain one part without the board
+      veinboard connect [claude|codex]    use VeinBoard from Claude Code or Codex in this folder
+      veinboard disconnect                undo that
+      veinboard mcp [folder]              let any other AI app connect through MCP
+
+    """
+
+const FIRST_PORT: u16 = 7373
+
+pub fn main() -> u8 fails { http.RouteConflict } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } { run(std.os.args())? }
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
+
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks, std.os.Libc } fails { http.RouteConflict } {
+    let words: Vec<str> = []
+    let port: u16 = 0
+    let quiet = false
+    let behind = false
+    let most_wait: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= args.len() { break }
+        let a = args[i].clone()
+        if a == "--no-open" { quiet = true } else if a == "--background" { behind = true } else if a == "--wait" {
+            // How many seconds the AI app lets one call take. `connect` fills this in.
+            most_wait = (std.num.parse_u64(if i + 1 < args.len() { args[i + 1].clone() } else { "" }) ?? 0) * 1000
+            continue(i + 2)
+        } else if a == "--port" {
+            let n = std.num.parse_u64(if i + 1 < args.len() { args[i + 1].clone() } else { "" }) ?? 0
+            if n == 0 || n > 65535 { say("Give a port between 1 and 65535, such as --port 7373."); return 2 }
+            port = n.to_u16()
+            continue(i + 2)
+        } else if a == "--help" || a == "-h" { say(HELP); return 0 } else if a.starts_with("--") { say("VeinBoard doesn’t know $a. Try --help."); return 2 } else { words.push(a) }
+        continue(i + 1)
+    }
+    if words.len() == 0 {
+        // Started inside a Blood project, the folder is obvious.
+        if !here_has_code() { say(HELP); return 2 }
+        words.push(".")
+    }
+    let verb = words[0].clone()
+    if verb == "mcp" {
+        // Without a folder it is the project the app has open. Claude Code names that one.
+        let given = if words.len() > 1 { words[1].clone() } else { std.sys.Env.var_non_empty("CLAUDE_PROJECT_DIR") ?? "." }
+        // An AI app can't see this window, so the connection itself explains a folder that is missing.
+        return veinboard.mcp.serve(std.path.resolve(given) ?? given, own_file(), most_wait)
+    }
+    if verb == "connect" || verb == "disconnect" { return link(verb == "connect", words) }
+    if verb == "explain" && words.len() >= 2 {
+        let .Some(root) = folder(words[1]) else { return 2 }
+        let part = if words.len() > 2 { words[2].clone() } else { "whole" }
+        let code = veinboard.worker.explain(root, part)
+        if veinboard.store.load_job(root, part) is .Some(j) { say(j.message) }
+        return code
+    }
+    let .Some(root) = folder(verb) else { return 2 }
+    board(root, port, quiet, behind)?
+}
+
+/// This program's own file.
+priv fn own_file() -> str needs { std.os.Libc } { std.os.self_path() ?? "veinboard" }
+
+/// `connect` and `disconnect`, for the tools named in `words`, or those found on this computer.
+priv fn link(on: bool, words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc } {
+    let tools: Vec<str> = []
+    let given = "."
+    for i in 1..words.len() { if veinboard.connect.label(words[i]) is .Some(_) { tools.push(words[i].clone()) } else { given = words[i].clone() } }
+    let root = std.path.resolve(given) ?? given
+    if !((try std.sys.Fs.stat(root)) is .Ok(s) && s.kind is .Dir) { say("“$given” isn’t a folder. Give the folder where you start Claude Code or Codex."); return 2 }
+    if tools.is_empty() { tools = if on { veinboard.connect.found() } else { veinboard.connect.ALL.to_vec() } }
+    if tools.is_empty() {
+        say("VeinBoard found neither Claude Code nor Codex on this computer. Name the one you use: “veinboard connect claude” or “veinboard connect codex”. For any other AI app, see “Choose your AI” on the board.")
+        return 2
+    }
+    let code: u8 = 0
+    for tool in tools {
+        match (try { if on { veinboard.connect.connect(root, tool, own_file())? } else { veinboard.connect.disconnect(root, tool)? } }) {
+            .Ok(done) => { say(done) },
+            .Err(e) => { say(e.message); code = 1 },
+        }
+    }
+    code
+}
+
+priv fn here_has_code() -> bool needs { std.sys.Fs } {
+    match (try veinboard.scan.project(".")) { .Ok(p) => p.files.len() > 0, .Err(_) => false }
+}
+
+/// The folder in full, or `.None` after saying what is wrong with it.
+priv fn folder(given: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+    let full = std.path.resolve(given) ?? given
+    let project = veinboard.scan.project(full) ?? {
+        say("VeinBoard can’t open “$given”. Check the path and try again.")
+        return .None
+    }
+    if project.files.len() == 0 {
+        say("There is no Blood code in “$given”. Point VeinBoard at a folder with .blood files.")
+        return .None
+    }
+    .Some(full)
+}
+
+/// `behind` is for a board a coding agent started: nobody sees its window, so it ends by itself.
+priv fn board(root: str, wanted: u16, quiet: bool, behind: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc } fails { http.RouteConflict } {
+    let token = std.enc.hex_str(std.sys.Random.bytes(16) ?? { say("VeinBoard couldn’t make a private address. Try again."); return 1 })
+    let program = own_file()
+    if wanted == 0 && veinboard.open.running(root) is .Some(place) {
+        say("VeinBoard is already open at ${place.address}")
+        if !quiet { veinboard.open.browse(place.address) }
+        return 0
+    }
+    let started = veinboard.worker.now_ms()
+    let looked = started
+    let mine = veinboard.open.claim(root)
+    defer let_go(move mine)
+    let claimed = mine is .Some(_)
+    let tries: u16 = if wanted == 0 { 20 } else { 1 }
+    for n in 0..tries {
+        let port = if wanted == 0 { FIRST_PORT + n } else { wanted }
+        let address = "http://127.0.0.1:$port/#$token"
+        let opened = false
+        let served = try {
+            provide { veinboard.server.Board(veinboard.server.Setup { root: root.clone(), token: token.clone(), port, program: program.clone() }) } {
+                http.serve_with(port, http.ServeOptions { tick_ms: .Some(500) }) { _ms =>
+                    if !opened {
+                        opened = true
+                        say("VeinBoard is open at $address")
+                        say("Leave this window open while you use it. Press Ctrl+C to stop.")
+                        if claimed { veinboard.open.opened(root, address) }
+                        if !quiet { veinboard.open.browse(address) }
+                    }
+                    if behind && veinboard.worker.now_ms() > looked + 60_000 {
+                        looked = veinboard.worker.now_ms()
+                        if unused(root, started, looked) { return http.TickAction.Stop }
+                    }
+                    http.TickAction.Continue
+                }?
+            }
+            true
+        } catch { std.sys.IoError { .. } => false, _ => ? }
+        if served || opened { return 0 }
+    }
+    say(if wanted == 0 { "VeinBoard couldn’t find a free port. Close another copy and try again." } else { "Port $wanted is in use. Try another one." })
+    1
+}
+
+priv fn let_go(move lock: Option<std.sys.Fs.Lock>) needs { std.sys.Fs } {
+    match move lock { .Some(l) => std.sys.Fs.Lock.release(move l), .None => () }
+}
+
+/// How long a board that an agent started stays without anyone using it.
+const UNUSED_MS: u64 = 7_200_000
+
+/// Whether no page has shown the board and no agent has waited for it for a long time.
+priv fn unused(root: str, started: u64, now: u64) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let seen = if veinboard.open.running(root) is .Some(place) { place.page_ms } else { 0 }
+    let waiting = if veinboard.store.load_agent(root, now) is .Some(a) { a.waiting } else { false }
+    !waiting && now > std.num.max(seen, started) + UNUSED_MS
+}

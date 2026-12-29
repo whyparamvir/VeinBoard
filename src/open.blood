@@ -1,0 +1,129 @@
+/// The boards open on this computer, so that one project has one board, and a coding agent can find it.
+///
+/// A board holds a lock for as long as it runs. The operating system drops it when the program ends,
+/// however it ends, so a crash never looks like an open board. The address holds the board's private
+/// token, so it is kept in the person's home folder and not with the project.
+namespace veinboard.open
+
+@derive(std.Json, Eq)
+pub struct Place {
+    pub root: str
+    pub address: str
+    /// When a page last showed this board, or 0.
+    pub page_ms: u64
+}
+
+/// How long after its last sign of life a page counts as open. Browsers let a page in the background
+/// speak up only once a minute.
+const PAGE_MS: u64 = 90_000
+
+/// Claims `root` for a board that is about to open. Returns `.None` when another board has it, or when
+/// the home folder can't be written to: the board works without this.
+pub fn claim(root: str) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let .Some(file) = record(root) else { return .None }
+    match move (try claimed(file)) { .Ok(lock) => .Some(move lock), .Err(_) => .None }
+}
+
+priv fn claimed(file: str) -> std.sys.Fs.Lock needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent_in(std.path.host_flavor(), file) ?? "")?
+    // Someone looking whether a board is open holds the lock for a moment.
+    let lock = std.sys.Fs.lock_path_within(file, std.time.millis(500))?
+    // The address of a board that is gone. Until there is a new one, no board counts as open.
+    let _ = try std.sys.Fs.remove(file)
+    lock
+}
+
+/// Notes the address of the board that claimed `root`, now that it answers.
+pub fn opened(root: str, address: str) needs { std.sys.Fs, std.sys.Env } {
+    let .Some(file) = record(root) else { return }
+    let _ = try std.sys.Fs.write_atomic(file, std.bytes.of_str(std.json.encode(Place { root: root.clone(), address: address.clone(), page_ms: 0 })))
+}
+
+/// The board open for `root`, if there is one.
+pub fn running(root: str) -> Option<Place> needs { std.sys.Fs, std.sys.Env } {
+    if record(root) is .Some(file) { found(file) } else { .None }
+}
+
+priv fn found(file: str) -> Option<Place> needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(file) ?? false) { return .None }
+    // The lock is a file of its own next to this one.
+    match (try std.sys.Fs.try_lock_path(file)) {
+        .Ok(.Some(lock)) => { std.sys.Fs.Lock.release(move lock); .None },
+        .Ok(.None) => read(file),
+        .Err(_) => .None,
+    }
+}
+
+priv fn read(file: str) -> Option<Place> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(file) ?? { return .None }
+    (try std.json.decode<Place>(text)).ok()
+}
+
+/// Notes that a page shows the board of `root` right now, or with 0, that it was closed.
+pub fn page_seen(root: str, now: u64) needs { std.sys.Fs, std.sys.Env } {
+    let .Some(file) = record(root) else { return }
+    let .Some(place) = read(file) else { return }
+    let _ = try std.sys.Fs.write_atomic(file, std.bytes.of_str(std.json.encode(Place { page_ms: now, ..place.clone() })))
+}
+
+/// Makes sure the person has the board of `root` in front of them: starts one if none is open, and
+/// opens the browser unless a page is there already. Returns the address.
+pub fn show(root: str, program: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if running(root) is .Some(place) {
+        if veinboard.worker.now_ms() > place.page_ms + PAGE_MS { browse(place.address) }
+        return .Some(place.address.clone())
+    }
+    // The board opens the browser itself. It has to outlive the agent's session.
+    if (try veinboard.run.start([program.clone(), root.clone(), "--background"], [])) is .Err(_) { return .None }
+    for _ in 0..80 {
+        std.sys.Clock.sleep(std.time.millis(100))
+        if running(root) is .Some(place) { return .Some(place.address.clone()) }
+    }
+    .None
+}
+
+/// Opens the browser. A failure isn't worth a message, because the address is shown as well.
+pub fn browse(address: str) needs { std.sys.Process, std.sys.Env } {
+    // For tests, which look at the board in their own way.
+    if std.sys.Env.var_non_empty("VEINBOARD_NO_BROWSER") is .Some(_) { return }
+    let argv: Vec<str> = match std.os.target() {
+        .Windows => ["rundll32", "url.dll,FileProtocolHandler", address.clone()],
+        .MacOs => ["open", address.clone()],
+        _ => ["xdg-open", address.clone()],
+    }
+    let _ = try veinboard.run.start(argv, [])
+}
+
+/// The file about the board of `root`.
+priv fn record(root: str) -> Option<str> needs { std.sys.Env } {
+    let .Some(home) = veinboard.ai.home_folder() else { return .None }
+    .Some("$home/.veinboard/open/${std.enc.hex_32(std.hash.blake3(same(root)))[0..16]}.json")
+}
+
+/// `root` in one spelling, however it was typed. Windows doesn't tell capitals apart.
+priv fn same(root: str) -> str {
+    let flat = root.replace("\\", "/")
+    while flat.len() > 1 && flat.ends_with("/") { flat = flat[..flat.len() - 1].clone() }
+    if std.os.target() is .Windows { std.text.ascii_lower_str(flat) } else { flat }
+}
+
+test "a folder is the same however it is written" {
+    if std.os.target() is .Windows { assert same("D:\\Work\\Shop\\") == same("d:/work/shop") }
+    assert same("/work/shop/") == same("/work/shop") && same("/a") != same("/b")
+}
+
+test "a board is found while it is open, and not after" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("veinboard-open")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = "${dir.path()}/open/x.json"
+        assert found(file) is .None
+        let lock = claimed(file)?
+        let early = found(file)
+        let wrote = try std.sys.write_text(file, std.json.encode(Place { root: "/p", address: "http://127.0.0.1:1/#x", page_ms: 0 }))
+        let there = found(file)
+        std.sys.Fs.Lock.release(move lock)
+        assert early is .None && wrote is .Ok(_) && found(file) is .None
+        assert there is .Some(place) && place.address == "http://127.0.0.1:1/#x"
+    }
+}

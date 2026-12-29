@@ -1,0 +1,565 @@
+/// Breaks good explanations in every way we could think of, and checks each break is caught, and
+/// that harmless differences aren't.
+namespace veinboard.check
+
+/// Every issue as "kind: text", then its fix, for a sample chart after `change`.
+priv fn whole_after(change: (mut veinboard.Chart) -> ()) -> Vec<veinboard.Issue> fails { std.json.Bad } {
+    let c = whole_chart()?
+    change(mut c)
+    chart(c, whole_part())
+}
+
+priv fn totals_after(change: (mut veinboard.Chart) -> ()) -> Vec<veinboard.Issue> fails { std.json.Bad } {
+    let c = totals_chart()?
+    change(mut c)
+    chart(c, totals_part())
+}
+
+/// Everything in `issues` as text, so a failed assert shows what was found.
+priv fn show(issues: Vec<veinboard.Issue>) -> str {
+    std.text.join(["${i.kind}: ${i.text}\n  ${i.fix}\n" for i in issues], "")
+}
+
+priv fn kinds_of(issues: Vec<veinboard.Issue>) -> str { std.text.join([i.kind.clone() for i in issues], " ") }
+
+/// True when there is exactly one issue, of this kind, whose fix mentions `fix`.
+priv fn only(issues: Vec<veinboard.Issue>, kind: str, fix: str) -> bool {
+    issues.len() == 1 && issues[0].kind == kind && issues[0].fix.contains(fix)
+}
+
+/// What people read must never hold code, however broken the chart is.
+priv fn plain(issues: Vec<veinboard.Issue>, part: veinboard.Part) -> bool {
+    let words = vocabulary(part)
+    for i in issues {
+        if i.text.is_empty() || !code_in(i.text, words).is_empty() || i.text.contains("top3") { return false }
+    }
+    true
+}
+
+// The samples pass.
+
+test "check samples: the whole sample passes" { assert show(chart(whole_chart()?, whole_part())) == "" }
+
+test "check samples: the totals sample passes as it is" { assert show(chart(totals_chart()?, totals_part())) == "" }
+
+test "check samples: the whole sample passes untouched when only its own lines and facts are asked for" {
+    let c = std.json.decode<veinboard.Chart>(whole_json())?
+    let p = whole_part()
+    p.covers = refs("main", [47, 48, 49, 50, 51, 53, 54, 55, 57, 58, 59])
+    p.covers.append_move(["top3.top3:43", "top3.ranked:23", "top3.report:35"])
+    p.funcs[4].source = []
+    p.facts.truncate(6)
+    assert show(chart(c, p)) == ""
+}
+
+// Nothing can be removed without being noticed.
+
+test "check gaps: removing any single covered line is always caught" {
+    let small = totals_chart()?
+    let part = totals_part()
+    spell_out(mut small, part)
+    for s in 0..small.steps.len() {
+        for r in 0..small.steps[s].covers.len() {
+            let cut = small.clone()
+            let gone = cut.steps[s].covers.remove(r)?
+            assert only(chart(cut, part), "uncovered", gone)
+        }
+    }
+    // The bigger one skips the parts of the check that don't look at lines, to stay quick.
+    let c = whole_chart()?
+    let p = whole_part()
+    spell_out(mut c, p)
+    assert uncovered(p, measure(c, p)).is_empty()
+    for s in 0..c.steps.len() {
+        for r in 0..c.steps[s].covers.len() {
+            let cut = c.clone()
+            let gone = cut.steps[s].covers.remove(r)?
+            assert only(uncovered(p, measure(cut, p)), "uncovered", gone)
+        }
+    }
+}
+
+/// Rewrites every range and bare function id as single lines.
+priv fn spell_out(mut c: veinboard.Chart, part: veinboard.Part) {
+    let coverage = measure(c, part)
+    for i in 0..c.steps.len() {
+        c.steps[i].covers = [coverage.needs[k].ref.clone() for k in coverage.by_step[i]]
+    }
+}
+
+test "check gaps: removing any single step is always caught" {
+    for part in [whole_part(), totals_part()] {
+        let c = if part.id == "whole" { whole_chart()? } else { totals_chart()? }
+        for s in 0..c.steps.len() {
+            let cut = c.clone()
+            let _ = cut.steps.remove(s)?
+            assert kinds_of(chart(cut, part)).contains("uncovered")
+        }
+    }
+}
+
+test "check gaps: a new line in the code is caught" {
+    let p = whole_part()
+    p.covers.push("top3.main:52")
+    let issues = chart(whole_chart()?, p)
+    assert only(issues, "uncovered", "- top3.main:52: } catch {")
+    assert issues[0].text == "Part of this program isn't explained here (1 line)."
+}
+
+test "check gaps: removing any note is caught when a fact needs it" {
+    let part = whole_part()
+    let c = whole_chart()?
+    for s in 0..c.steps.len() {
+        for n in 0..c.steps[s].notes.len() {
+            let cut = c.clone()
+            let gone = cut.steps[s].notes.remove(n)?
+            let issues = missing_facts(cut, part)
+            assert kinds_of(issues).contains("fact")
+            for id in gone.about { assert show(issues).contains("\n- $id (") }
+        }
+    }
+}
+
+test "check gaps: removing any single fact from a note is caught" {
+    let part = whole_part()
+    let c = whole_chart()?
+    for s in 0..c.steps.len() {
+        for n in 0..c.steps[s].notes.len() {
+            for a in 0..c.steps[s].notes[n].about.len() {
+                let cut = c.clone()
+                let gone = cut.steps[s].notes[n].about.remove(a)?
+                assert only(missing_facts(cut, part), "fact", "\n- $gone (")
+            }
+        }
+    }
+}
+
+// Shape.
+
+test "check shape: no steps" {
+    let issues = whole_after { c => c.steps.clear() }?
+    assert only(issues, "shape", "\"steps\" is empty")
+}
+
+test "check shape: nothing to compare with is never a pass" {
+    let p = whole_part()
+    p.funcs = []
+    p.covers = []
+    p.facts = []
+    assert only(chart(whole_chart()?, p), "uncovered", "holds no code")
+}
+
+test "check shape: blank titles" {
+    let issues = whole_after { c =>
+        c.title = " "
+        c.steps[1].title = ""
+        c.steps[3].title = "…"
+    }?
+    assert kinds_of(issues) == "shape shape"
+    assert issues[1].fix.contains("step \"s2\", step \"s4\"")
+}
+
+test "check shape: repeated step ids" { assert only(whole_after { c => c.steps[3].id = "s2" }?, "shape", "more than once: s2") }
+
+test "check shape: blank step id" { assert only(whole_after { c => c.steps[3].id = "" }?, "shape", "step number 4") }
+
+test "check shape: inside a step that doesn't exist" { assert only(totals_after { c => c.steps[3].inside = "s99" }?, "shape", "step \"s4\" is inside \"s99\"") }
+
+test "check shape: inside a step that doesn't repeat" { assert only(totals_after { c => c.steps[3].inside = "s1" }?, "shape", "which has kind \"step\"") }
+
+test "check shape: steps inside each other" {
+    let issues = totals_after { c =>
+        c.steps[3].kind = "repeat"
+        c.steps[1].inside = "s4"
+    }?
+    assert only(issues, "shape", "never reaches an outer step")
+    assert only(totals_after { c => c.steps[1].inside = "s2" }?, "shape", "never reaches an outer step")
+}
+
+/// Adds copies of the first step until there are `n` steps.
+priv fn grow(mut c: veinboard.Chart, n: u64) {
+    while c.steps.len() < n {
+        let s = c.steps[0].clone()
+        s.id = "x${c.steps.len()}"
+        s.notes = []
+        c.steps.insert(0, move s) ?? ()
+    }
+}
+
+test "check shape: a step listed before the group it is in" {
+    let issues = totals_after { c =>
+        let s = c.steps.remove(1) ?? return
+        c.steps.insert(4, move s) ?? ()
+    }?
+    assert only(issues, "shape", "Listed too early: step \"s3\" is inside \"s2\"; step \"s4\" is inside \"s2\"; step \"s5\" is inside \"s2\".")
+    assert plain(issues, totals_part())
+}
+
+test "check shape: too many steps" {
+    let c = whole_chart()?
+    grow(mut c, 40)
+    assert show(chart(c, whole_part())) == ""
+    grow(mut c, 41)
+    assert only(chart(c, whole_part()), "shape", "41 steps and the limit is 40")
+}
+
+test "check shape: no end" { assert only(whole_after { c => c.steps[5].kind = "step" }?, "shape", "No step has kind \"end\"") }
+
+test "check shape: a loop over a list is no excuse for a missing end" {
+    let issues = totals_after { c =>
+        let last = c.steps.remove(6) ?? return
+        c.steps[0].covers.append_move(move last.covers)
+    }?
+    assert only(issues, "shape", "No step has kind \"end\"")
+}
+
+test "check shape: a program that never finishes needs no end" {
+    let p = server_part()
+    assert show(chart(server_chart(), p)) == ""
+}
+
+test "check shape: a step after the endless part still needs an end" {
+    let c = server_chart()
+    let s = c.steps[0].clone()
+    s.id = "s9"
+    c.steps.push(move s)
+    assert only(chart(c, server_part()), "shape", "No step has kind \"end\"")
+}
+
+test "check shape: an unknown kind of step or note" {
+    let issues = whole_after { c =>
+        c.steps[1].kind = "decision"
+        c.steps[0].notes[0].kind = "Uses"
+    }?
+    assert kinds_of(issues) == "shape fact"
+    assert issues[0].fix.contains("step \"s2\" has kind \"decision\"; ") || issues[0].fix.contains("; step \"s2\" has kind \"decision\"")
+}
+
+test "check shape: opens a function that doesn't exist" { assert only(whole_after { c => c.steps[3].opens = "top3.sorted" }?, "shape", "step \"s4\" opens \"top3.sorted\"") }
+
+test "check shape: invented references are reported once, together" {
+    let issues = whole_after { c =>
+        c.steps[0].covers.push("top3.main:900")
+        c.steps[1].covers.push("top3.load:4")
+        c.steps[2].covers.push("line 12")
+        c.steps[3].covers.push("top3.main:59-47")
+        c.steps[4].covers.push("top3.main:47-900")
+    }?
+    assert only(issues, "shape", "\"top3.main:900\" in step \"s1\"; \"top3.load:4\" in step \"s2\"; \"line 12\" in step \"s3\"; \"top3.main:59-47\" in step \"s4\"; \"top3.main:47-900\" in step \"s5\"")
+}
+
+// Coverage.
+
+test "check lines: one issue for each function, with its source" {
+    let issues = whole_after { c =>
+        c.steps[0].covers = []
+        c.steps[1].covers = ["top3.main:48-49"]
+        c.steps[3].covers = ["top3.ranked:23"]
+        c.steps[4].covers = []
+    }?
+    assert kinds_of(issues) == "uncovered uncovered uncovered"
+    assert issues[0].text == "Part of this program isn't explained here (4 lines)."
+    assert issues[0].fix.contains("\n- top3.main:47: let path = std.sys.Env.var(\"SCORES\") ?? \"scores.csv\"\n- top3.main:53: std.sys.IoError { path: p, .. } => {\n")
+    assert issues[1].text == "A whole piece of this program isn't explained here (4 lines)."
+    assert issues[2].text == "Part of this program isn't explained here (6 lines)."
+    assert plain(issues, whole_part())
+}
+
+test "check lines: a function the list of lines forgot still has to be explained" {
+    let p = whole_part()
+    p.funcs.push(veinboard.Func { id: "top3.twice", name: "twice", file: "main.blood", line: 90, end_line: 90, doc: "", signature: "fn twice(n: u64) -> u64", source: ["pub fn twice(n: u64) -> u64 { n * 2 }"], is_test: false })
+    p.funcs.push(veinboard.Func { id: "top3.nothing", name: "nothing", file: "main.blood", line: 92, end_line: 94, doc: "", signature: "fn nothing()", source: ["pub fn nothing() {", "    // Later.", "}"], is_test: false })
+    assert only(chart(whole_chart()?, p), "uncovered", "top3.twice:90: pub fn twice")
+}
+
+test "check lines: one step that claims everything" {
+    let issues = totals_after { c =>
+        for s in mut c.steps { s.covers = [] }
+        c.steps[2].covers = ["top3.totals"]
+    }?
+    assert only(issues, "uncovered", "step \"s3\" covers 10 of 10 lines")
+    assert issues[0].text == "One step claims to explain nearly everything, so something may be missing."
+}
+
+test "check lines: one step that claims everything on top of honest steps" {
+    let everything: Vec<str> = ["top3.main", "top3.top3", "top3.totals", "top3.ranked", "top3.report"]
+    let issues = whole_after { c => c.steps[0].covers = everything.clone() }?
+    assert only(issues, "uncovered", "step \"s1\" covers 33 of 33 lines")
+}
+
+test "check lines: opening the part itself doesn't excuse claiming everything" {
+    let issues = totals_after { c =>
+        for s in mut c.steps { s.covers = [] }
+        c.steps[2].covers = ["top3.totals"]
+        c.steps[2].opens = "top3.totals"
+    }?
+    assert only(issues, "uncovered", "step \"s3\" covers 10 of 10 lines")
+}
+
+test "check lines: a single step for a long function" {
+    let p = whole_part()
+    p.id = "top3.long"
+    p.facts = []
+    let c = whole_chart()?
+    c.steps = [c.steps[5].clone()]
+    c.steps[0].covers = ["top3.main", "top3.top3", "top3.totals", "top3.ranked", "top3.report"]
+    assert only(chart(c, p), "uncovered", "step \"s6\" covers 33 of 33 lines on its own.")
+}
+
+test "check lines: mostly steps that match nothing" {
+    let issues = totals_after { c =>
+        for s in mut c.steps { s.covers = [] }
+        c.steps[1].covers = ["top3.totals:8-13"]
+        c.steps[2].covers = ["top3.totals:14-19"]
+    }?
+    assert only(issues, "uncovered", "5 of 7 steps cover no line")
+}
+
+// Facts.
+
+test "check facts: a missing fact is described by kind, without code" {
+    let p = whole_part()
+    let issues = whole_after { c =>
+        for s in mut c.steps { s.notes = [] }
+    }?
+    assert kinds_of(issues) == "fact fact fact fact"
+    assert issues[0].text == "It leaves out 3 things that can stop the program."
+    assert issues[1].text == "It leaves out 3 problems the program handles itself."
+    assert issues[2].text == "It leaves out 2 things the program shows, saves or sends."
+    assert issues[3].text == "It leaves out 2 things the program needs from outside."
+    assert issues[0].fix.contains("\n- f9 (top3.totals:12): split_once can fail with NotFound")
+    assert plain(issues, p)
+    let one = whole_after { c => c.steps[0].notes = [] }?
+    assert one[0].text == "It leaves out something the program needs from outside."
+}
+
+test "check facts: a note of the wrong kind doesn't count" {
+    assert only(totals_after { c => c.steps[3].notes[0].kind = "answer" }?, "fact", "f1 (top3.totals:12): split_once can fail with NotFound (step \"s4\" has it in a note of kind \"answer\"")
+    assert only(whole_after { c => c.steps[5].notes[0].kind = "stops" }?, "fact", "f5 (top3.main:50)")
+    assert only(whole_after { c => c.steps[0].notes[0].kind = "sends" }?, "fact", "f1 (top3.main:47)")
+    assert only(whole_after { c => c.steps[5].notes[1].kind = "uses" }?, "fact", "f6 (top3.main:50)")
+}
+
+test "check facts: a note with no words doesn't count" { assert only(totals_after { c => c.steps[3].notes[0].text = " – " }?, "fact", "has no text") }
+
+test "check facts: a crash that must be mentioned" {
+    let p = totals_part()
+    p.facts[2].must = true
+    assert show(chart(totals_chart()?, p)) == ""
+    let c = totals_chart()?
+    c.steps[5].notes = []
+    assert only(chart(c, p), "fact", "f3 (top3.totals:16)")
+}
+
+test "check facts: a kind of fact nobody planned for still needs a note" {
+    let p = totals_part()
+    p.facts.push(fact("f4", "waits", "top3.totals", 9, "waits for a lock", true))
+    assert only(chart(totals_chart()?, p), "fact", "f4 (top3.totals:9): waits for a lock")
+}
+
+test "check facts: one note that claims a pile of unrelated facts" {
+    let p = whole_part()
+    for i in 0..7 {
+        let line: u64 = 23 + i
+        p.facts.push(fact("g$i", "stops", if i < 4 { "top3.ranked" } else { "top3.report" }, if i < 4 { line } else { line + 8 }, "thing $i can fail", true))
+    }
+    let c = whole_chart()?
+    for i in 0..7 { c.steps[2].notes[0].about.push("g$i") }
+    assert only(chart(c, p), "fact", "claims 8 separate things")
+}
+
+// Wording.
+
+test "check words: names and symbols from the code are caught wherever people see them" {
+    let p = whole_part()
+    p.funcs[0].source.push("// end")
+    p.funcs[0].source.push("if n > MAX_ROWS { std.sys.Env.var(DATA_FOLDER) }")
+    let v = vocabulary(p)
+    let bad = [
+        "Uses read_text to open the file", "Calls split_once", "Read_text opens it", "Fails with NotFound", "Shows an IoError",
+        "Stops with Malformed when a score is bad", "Looks at std.sys.Env for the setting", "Takes kv.after as the score", "Runs top3.totals",
+        "Takes the text (totals())", "The std::sys files", "Turns text -> totals", "Uses “scores.csv” ?? the setting", "Starts with {}",
+        "Reads the `path`", "Turns the score into an i64", "Matches .Equal scores", "Keeps v[0] first", "Runs report(ranked) last",
+        "See line 12 for the rule", "Lines 12-15 do the adding", "This is line number 47", "Goes through 0..3", "Splits it into a kv",
+        "Runs main:47", "This is f4", "Several IoErrors", "One bad line: Malformed", "Starts with report(v, 3)", "Up to MAX_ROWS lines",
+    ]
+    let missed = [text.clone() for text in bad if code_in(text, v).is_empty()]
+    assert std.text.join(missed, "\n") == ""
+}
+
+test "check words: every place people read is looked at" {
+    let issues = whole_after { c =>
+        c.title = "Use read_text"
+        c.gist = "Use read_text"
+        c.steps[0].title = "Use read_text"
+        c.steps[0].label = "read_text"
+        c.steps[0].explain.push("Use read_text")
+        c.steps[0].notes[0].text = "read_text"
+    }?
+    assert only(issues, "code", "the title uses read_text")
+    assert issues[0].text.contains("6 places")
+    for place in ["the gist", "the title of step", "the label of step", "the explain text of step", "a note in step"] { assert issues[0].fix.contains(place) }
+}
+
+test "check words: a name only a fact spells out is still a name" {
+    let p = totals_part()
+    let c = totals_chart()?
+    c.steps[3].detail = "Fails with NotFound"
+    p.funcs[0].source = [l.replace("NotFound", "X") for l in p.funcs[0].source]
+    p.funcs[0].signature = "fn totals(text: str)"
+    assert only(chart(c, p), "code", "uses NotFound")
+}
+
+test "check words: the worst problems come first" {
+    let issues = whole_after { c =>
+        c.steps[0].detail = "Uses read_text"
+        c.steps[0].notes = []
+        c.steps[1].covers = []
+        c.steps[5].kind = "step"
+    }?
+    assert kinds_of(issues) == "shape uncovered fact code"
+    assert plain(issues, whole_part())
+}
+
+// Harmless differences.
+
+test "check fine: ordinary words that are also names in the code are fine" {
+    let good = [
+        "Uses the name, the score and the total on each line", "Main text of the report", "The first line of the file", "Line 1 holds the headings",
+        "Reads “scores.csv” unless SCORES says otherwise", "Reads scores.csv", "Handles file(s) and score(s)", "Overflow is rare. Malformed lines stop it.",
+        "Shown as “I/O error”, then the file name", "Costs $5 (about 10% more)", "Ranked 1.5 times, e.g. for ties, i.e. rarely", "Up to 40 lines, or 3 per line",
+        "Ends at 10:30…", "Saved to GitHub", "What now?", "Someone’s total – the highest", "and/or both", "A map of names to totals", "Entry by entry",
+        "Looks in DATA_FOLDER", "Note: Overflow is rare here", "Stop On Malformed Lines", "The total(if any), the name(optional)", "Keeps a list, a map and a set",
+        "Is there more text to read? If so, go again", "Sort, match, loop and return", "Main, Report and Entry are ordinary words", "Try again for each letter in v or m",
+        "Opens a file, writes to it, then closes it", "The value is true or false, never null", "Let people use their own path", "Fails when the key is unknown",
+        "See https://example.com/a", "Wait... then go on", "The CSV file", "Über 12 Zeilen, résumé",
+    ]
+    let p = whole_part()
+    p.funcs[0].source.push("std.sys.Env.var(DATA_FOLDER)")
+    let v = vocabulary(p)
+    let flagged = [text.clone() for text in good if !code_in(text, v).is_empty()]
+    assert std.text.join(flagged, "\n") == ""
+}
+
+test "check fine: words the program itself shows are fine" {
+    let p = totals_part()
+    p.funcs[0].source[1] = "    print(\"user_name -> ${"$"}m.total NotFound, order.name\")"
+    let c = totals_chart()?
+    c.steps[0].detail = "Prints “user_name -> ” first, with the user_name"
+    c.steps[1].explain.push("Says NotFound with the order.name")
+    assert show(chart(c, p)) == ""
+}
+
+test "check fine: harmless ways to write covers" {
+    let issues = totals_after { c =>
+        c.steps[0].covers = ["top3.totals:7-8", " top3.totals:8 "]
+        c.steps[1].covers = ["top3.totals:9-9"]
+        c.steps[2].covers = ["top3.totals:10–11", "top3.totals:10"]
+        c.steps[5].covers = ["top3.totals: 15 - 18"]
+        c.steps[6].covers = ["top3.totals:19", "top3.totals:20"]
+    }?
+    assert show(issues) == ""
+}
+
+test "check fine: a chart may differ in order, ids, kinds and extras" {
+    let issues = whole_after { c =>
+        c.gist = ""
+        for s in mut c.steps {
+            s.explain = []
+            s.detail = ""
+            s.opens = ""
+            s.id = "step-${s.id}"
+        }
+        c.steps[0].kind = "question"
+        c.steps[2].kind = "repeat"
+        c.steps[3].inside = "step-s3"
+        c.steps[3].notes.push(veinboard.Note { kind: "answer", text: "yes: goes first", about: [] })
+        c.steps[0].notes.push(veinboard.Note { kind: "crashes", text: "never", about: ["f99"] })
+    }?
+    assert show(issues) == ""
+}
+
+test "check fine: an end with no lines of its own is fine" {
+    let issues = totals_after { c =>
+        c.steps[5].covers.push("top3.totals:19")
+        c.steps[6].covers = []
+    }?
+    assert show(issues) == ""
+}
+
+test "check fine: a handled problem may be a stop, an answer or a message" {
+    for kind in ["stops", "answer", "sends"] {
+        let c = whole_chart()?
+        c.steps[1].notes[1].kind = kind.clone()
+        assert show(chart(c, whole_part())) == ""
+    }
+}
+
+test "check fine: one step is enough for a small function" {
+    let p = totals_part()
+    p.id = "top3.report"
+    p.funcs = [sample_func("report", 34, 40)]
+    p.covers = refs("report", [35, 36, 37, 39])
+    p.facts = []
+    let c = totals_chart()?
+    c.steps = [c.steps[6].clone()]
+    c.steps[0].covers = ["top3.report"]
+    assert show(chart(c, p)) == ""
+}
+
+test "check fine: one note may speak for many failures that mean the same" {
+    let p = totals_part()
+    let c = totals_chart()?
+    for i in 0..9 {
+        p.facts.push(fact("g$i", "stops", "top3.totals", 13, "line 13: parse_i64 can fail with Malformed on field $i of \"row $i\"", true))
+        c.steps[4].notes[0].about.push("g$i")
+    }
+    assert show(chart(c, p)) == ""
+}
+
+test "check fine: a step may hand many facts to the function it opens" {
+    let p = whole_part()
+    let c = whole_chart()?
+    for i in 0..9 {
+        let line: u64 = 8 + i
+        p.facts.push(fact("g$i", "stops", "top3.totals", line, "thing $i can fail", true))
+        c.steps[2].notes[0].about.push("g$i")
+    }
+    assert show(chart(c, p)) == ""
+}
+
+test "check fine: quotes, letters and comments in the code don't confuse it" {
+    let v = Vocabulary { names: Set.new(), errors: Set.new(), funcs: Set.new(), facts: Set.new(), shown: "", endless: false, loops: false }
+    let code = r##"let a_b = '"' // it's skip_me "
+let c = "one \"two_x\" ${f(g_h)} $i_j $$k_l"
+let d = r#"raw_m "n""# + '\'' + "tail_o"
+while true { fail .TooBig }"##
+    read_code(code, mut v)
+    for name in ["a_b", "g_h", "i_j", "f", "TooBig"] { assert v.names.contains(name) }
+    for name in ["skip_me", "two_x", "k_l", "raw_m", "tail_o", "r"] { assert !v.names.contains(name) }
+    for text in ["two_x", "raw_m \"n\"", "tail_o", "k_l"] { assert v.shown.contains(text) }
+    assert v.errors.contains("TooBig") && v.endless && v.loops
+}
+
+/// A program that answers requests until someone stops it.
+priv fn server_part() -> veinboard.Part {
+    veinboard.Part {
+        id: "app.main",
+        funcs: [veinboard.Func { id: "app.main", name: "main", file: "app.blood", line: 1, end_line: 6, doc: "", signature: "fn main()", source: ["pub fn main() {", "    let door = open()", "    loop {", "        answer(door)", "    }", "}"], is_test: false }],
+        helpers: [],
+        covers: ["app.main:2", "app.main:3", "app.main:4"],
+        facts: [],
+    }
+}
+
+priv fn step(id: str, title: str, kind: str, inside: str, covers: str) -> veinboard.Step {
+    veinboard.Step { id: id.clone(), title: title.clone(), detail: "", kind: kind.clone(), inside: inside.clone(), label: "", covers: [covers.clone()], notes: [], explain: [], opens: "" }
+}
+
+priv fn server_chart() -> veinboard.Chart {
+    veinboard.Chart {
+        title: "Answer visitors",
+        gist: "",
+        steps: [step("s1", "Open the door", "step", "", "app.main:2"), step("s2", "Wait for a visitor", "repeat", "", "app.main:3"), step("s3", "Answer them", "step", "s2", "app.main:4")],
+    }
+}

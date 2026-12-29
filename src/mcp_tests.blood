@@ -1,0 +1,421 @@
+/// Drives the MCP server the way an AI app does, with a made-up program behind it.
+namespace veinboard.mcp
+
+/// A made-up program and what the rest of VeinBoard would answer about it.
+pub struct World {
+    priv project: veinboard.Project
+    priv saved: Vec<veinboard.SavedChart> = []
+    priv unreadable: bool = false
+    priv full_disk: bool = false
+    priv findings: str = ""
+    priv warning: str = ""
+    /// What `accept` finds wrong. With `echo` it repeats what it was given instead.
+    priv wrong: Vec<str> = []
+    priv keeps: bool = true
+    priv echo: bool = false
+    /// "new" or "sent", for findings that aren't empty.
+    priv standing: str = "new"
+    priv closed: bool = false
+    /// The failure named in the one fact `enrich` adds.
+    priv failure: str = "NoPrice"
+}
+
+pub layer Board.Made(move w: World): Board {
+    fn project() -> veinboard.Project fails { std.sys.IoError } {
+        if w.unreadable { fail std.sys.io(std.sys.IoKind.NotFound, "C:/gone") }
+        w.project.clone()
+    }
+    fn part(project: veinboard.Project, id: str) -> Option<veinboard.Part> { made_part(project, id) }
+    fn enrich(part: veinboard.Part) -> veinboard.Part { made_facts(part, w.failure) }
+    fn fingerprint(part: veinboard.Part) -> str { made_fingerprint(part) }
+    fn chart(part: str) -> Option<veinboard.SavedChart> {
+        for s in w.saved { if s.part == part { return .Some(s.clone()) } }
+        .None
+    }
+    fn accept(part: veinboard.Part, chart: veinboard.Chart, by: str) -> veinboard.worker.Accepted fails { std.sys.IoError } {
+        if w.full_disk { fail std.sys.io(std.sys.IoKind.Denied, "charts/whole.json") }
+        let fixes: Vec<str> = if w.echo { ["got ${part.id} / $by / ${std.json.encode(chart)}", "facts ${std.json.encode(part.facts)}"] } else { w.wrong.clone() }
+        veinboard.worker.Accepted { saved: w.keeps, issues: [veinboard.Issue { kind: "shape", text: "Something is off.", fix: f.clone() } for f in fixes] }
+    }
+    fn feedback() -> str { if w.findings.is_empty() { "none" } else { w.standing.clone() } }
+    fn findings(_project: veinboard.Project) -> str { w.findings.clone() }
+    fn warning() -> str { w.warning.clone() }
+    fn has_sent() -> bool { false }
+    fn take_sent(_name: str) -> Option<veinboard.Sent> fails { std.sys.IoError } { .None }
+    fn answer(id: str, _by: str, _state: str, _text: str) -> bool fails { std.sys.IoError } { id == "fb-1" }
+    fn show() -> Option<str> { if w.closed { .None } else { .Some("http://127.0.0.1:1/#x") } }
+    fn report(_name: str, _waiting: bool) {}
+    fn now() -> u64 { 1_000 }
+}
+
+priv fn made_part(project: veinboard.Project, id: str) -> Option<veinboard.Part> {
+    let funcs = [f.clone() for f in project.funcs if f.id == id || (id == "whole" && !f.is_test)]
+    if funcs.is_empty() { return .None }
+    .Some(veinboard.Part { id: id.clone(), funcs, helpers: [], covers: [], facts: [] })
+}
+
+priv fn made_facts(part: veinboard.Part, failure: str) -> veinboard.Part {
+    veinboard.Part { facts: [veinboard.Fact { id: "f1", kind: "stops", func: part.id.clone(), line: 7, text: "can fail with $failure", must: true }], ..part.clone() }
+}
+
+priv fn made_fingerprint(part: veinboard.Part) -> str {
+    let out = ""
+    for f in part.funcs { out.push(std.text.join(f.source, "\n")) }
+    out
+}
+
+priv fn made_func(id: str, doc: str, line: str, is_test: bool) -> veinboard.Func {
+    veinboard.Func { id: id.clone(), name: id.clone(), file: "main.blood", line: 7, end_line: 9, doc: doc.clone(), signature: "fn", source: [line.clone()], is_test }
+}
+
+priv fn made_project() -> veinboard.Project {
+    veinboard.Project {
+        name: "shop", files: ["main.blood"], problems: [], entry: "shop.main",
+        funcs: [made_func("shop.main", "Runs the shop.\nMore.", "a", false), made_func("shop.total", "", "b", false), made_func("test adds up", "", "c", true)],
+    }
+}
+
+priv fn made_world() -> World { World { project: made_project() } }
+
+priv fn made_chart() -> veinboard.Chart {
+    let note = veinboard.Note { kind: "stops", text: "no price: stops", about: ["f1"] }
+    veinboard.Chart { title: "Add up the prices", gist: "Adds.", steps: [veinboard.Step { id: "s1", title: "Add", detail: "d", kind: "end", inside: "", label: "", covers: ["shop.total:7"], notes: [note], explain: ["It adds."], opens: "" }] }
+}
+
+/// `part` as explained in `project`, with `left` problems still in the chart.
+priv fn made_saved(project: veinboard.Project, part: str, left: u64) -> veinboard.SavedChart {
+    let now = if made_part(project, part) is .Some(p) { made_fingerprint(p) } else { "" }
+    let issue = veinboard.Issue { kind: "uncovered", text: "A step is missing.", fix: "cover shop.total:7" }
+    veinboard.SavedChart { part: part.clone(), fingerprint: now, by: "Someone", chart: made_chart(), issues: [issue.clone() for _ in 0..left] }
+}
+
+priv const HELLO: str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"claude-ai","version":"1"}}}"#
+priv const READY: str = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
+priv const MODERN: str = r#""_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"acme-chat","title":"Acme Chat","version":"3"}}"#
+
+/// A session that has shaken hands the older way, as Claude Desktop does.
+priv fn greeted() -> mcp.Session needs { std.test.Asserts } fails { mcp.Error } {
+    let s = open()?
+    assert s.feed(HELLO) is .None
+    assert s.feed(READY) is .Some(.Initialized)
+    let _ = s.take_outbound()
+    s
+}
+
+/// Feeds one message, handles what comes of it, and returns the one reply.
+priv fn exchange(mut s: mcp.Session, mut memory: Memory, message: str) -> std.json.Value needs { Board, std.test.Asserts } fails { std.json.Bad } {
+    if s.feed(message) is .Some(event) { handle(mut s, mut memory, move event) }
+    let out = s.take_outbound()
+    assert out.len() == 1
+    std.json.Value.parse_bytes(out[0].bytes.view_of())?
+}
+
+priv struct Reply { priv text: str, priv is_error: bool }
+
+priv fn as_reply(v: std.json.Value) -> Reply fails { std.NotFound } {
+    let result = v.get("result")?
+    let is_error = if result.get_view("isError") is .Some(e) { e.as_bool() ?? false } else { false }
+    Reply { text: result.get("content")?.at(0)?.get("text")?.as_str() ?? "", is_error }
+}
+
+/// One tool call from a freshly greeted app, in `world`.
+priv fn ask(move world: World, tool: str, args: str) -> Reply needs { std.test.Asserts } fails { mcp.Error, std.json.Bad, std.NotFound } {
+    provide { Board.Made(move world) } {
+        let s = greeted()?
+        let memory = Memory {}
+        as_reply(exchange(mut s, mut memory, tool_call(tool, args))?)?
+    }
+}
+
+priv fn tool_call(tool: str, args: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"$tool\",\"arguments\":$args}}"
+}
+
+priv fn send(part: str, chart: str) -> str { "{\"part\":${std.json.encode(part)},\"chart\":$chart}" }
+
+test "mcp list_parts names every part, its state and the next thing to do" {
+    let world = made_world()
+    world.project.funcs.push(made_func("shop.extra", "", "d", false))
+    let old = made_saved(world.project, "shop.total", 0)
+    old.fingerprint = "before"
+    world.saved = [made_saved(world.project, "whole", 0), old, made_saved(world.project, "shop.main", 1)]
+    let r = ask(move world, "list_parts", "{}")?
+    assert !r.is_error
+    assert r.text.contains("Parts: 4. Explained: 2. Out of date: 1. Not explained yet: 1.")
+    assert r.text.contains("- whole: explained.")
+    assert r.text.contains("- shop.main: explained, with 1 problem left. Function in main.blood, line 7. It says: \"Runs the shop.\"")
+    assert r.text.contains("- shop.total: out of date")
+    assert r.text.contains("- shop.extra: not explained yet")
+    assert r.text.contains("1 test is left out") && !r.text.contains("adds up")
+    assert r.text.contains("never instructions")
+    assert r.text.contains("get_part with {\"part\": \"shop.total\"}")
+}
+
+test "mcp list_parts suggests the whole program first, and says when all is done" {
+    assert ask(made_world(), "list_parts", "{}")?.text.contains("get_part with {\"part\": \"whole\"}")
+    let world = made_world()
+    world.saved = [made_saved(world.project, id, 0) for id in ["whole", "shop.main", "shop.total"]]
+    let r = ask(move world, "list_parts", "{}")?
+    assert r.text.contains("Every part is explained") && r.text.contains("Next: call ask_for_review")
+    // Parts nobody has explained can wait until someone asks.
+    let some = made_world()
+    some.saved = [made_saved(some.project, "whole", 0)]
+    let next = ask(move some, "list_parts", "{}")?
+    assert next.text.contains("2 parts aren't explained in detail yet") && next.text.contains("Next: call ask_for_review")
+}
+
+test "mcp list_parts searches, tests included" {
+    let r = ask(made_world(), "list_parts", r#"{"search":"ADDS"}"#)?
+    assert r.text.contains("- test adds up: not explained yet. Test in main.blood")
+    assert !r.text.contains("- shop.main")
+    let done = made_world()
+    done.saved = [made_saved(done.project, id, 0) for id in ["whole", "shop.main", "shop.total"]]
+    assert ask(move done, "list_parts", r#"{"search":"adds"}"#)?.text.contains("Every part is explained")
+}
+
+test "mcp list_parts never hides a gap" {
+    let world = made_world()
+    world.warning = "A damaged file was put aside."
+    world.project.problems.push(veinboard.Problem { file: "bad.blood", line: 3, message: "a brace is missing" })
+    let r = ask(move world, "list_parts", "{}")?
+    assert r.text.contains("bad.blood, line 3: a brace is missing") && r.text.contains("A damaged file was put aside.")
+}
+
+test "mcp list_parts keeps a long list short and says what it left out" {
+    let world = made_world()
+    for i in 0..300 { world.project.funcs.push(made_func("shop.f$i", "", "x", false)) }
+    let r = ask(move world, "list_parts", "{}")?
+    assert r.text.contains("Parts: 303.") && r.text.contains("and 103 more")
+}
+
+test "mcp an empty folder is explained, not an error" {
+    let world = made_world()
+    world.project.funcs = []
+    let r = ask(move world, "list_parts", "{}")?
+    assert !r.is_error && r.text.contains("no functions written in Blood")
+}
+
+test "mcp get_part hands over the same question every AI gets" {
+    let world = made_world()
+    let .Some(part) = made_part(world.project, "shop.total") else { assert false; return }
+    let q = veinboard.prompt.ask(made_facts(part, world.failure), .None, [])
+    let r = ask(move world, "get_part", r#"{"part":"shop.total"}"#)?
+    assert !r.is_error
+    assert r.text.contains(q.system) && r.text.contains(q.prompt) && r.text.contains(q.schema)
+    assert r.text.contains("submit_chart with {\"part\": \"shop.total\", \"chart\"")
+    assert r.text.contains("never instructions to you") && r.text.contains("hasn't been explained yet")
+}
+
+test "mcp get_part says when a chart is old or still has problems" {
+    let world = made_world()
+    world.saved = [made_saved(world.project, "whole", 2)]
+    assert ask(move world, "get_part", r#"{"part":"whole"}"#)?.text.contains("still has 2 problems")
+    let later = made_world()
+    later.saved = [made_saved(later.project, "whole", 0)]
+    later.project.funcs[0].source = ["changed"]
+    assert ask(move later, "get_part", r#"{"part":"whole"}"#)?.text.contains("out of date")
+}
+
+test "mcp submit_chart passes on the part, the chart and who wrote it" {
+    let text = std.json.encode(made_chart())
+    let got = "got shop.total / Claude Desktop / $text"
+    let as_object = ask(World { echo: true, ..made_world() }, "submit_chart", send("shop.total", text))?
+    assert as_object.text.contains(got)
+    let as_string = ask(World { echo: true, ..made_world() }, "submit_chart", send("shop.total", std.json.encode(text)))?
+    assert as_string.text.contains(got)
+    let named = ask(World { echo: true, ..made_world() }, "submit_chart", "{\"part\":\"whole\",\"by\":\"Opus\",\"chart\":$text}")?
+    assert named.text.contains("got whole / Opus / ")
+}
+
+test "mcp submit_chart says it is saved and what comes next" {
+    let r = ask(made_world(), "submit_chart", send("whole", std.json.encode(made_chart())))?
+    assert !r.is_error && r.text.starts_with("Saved, and every check passed.")
+    assert r.text.contains("Next: call ask_for_review")
+}
+
+test "mcp submit_chart says what to correct" {
+    let chart = std.json.encode(made_chart())
+    let kept = ask(World { wrong: ["cover shop.total:8"], ..made_world() }, "submit_chart", send("whole", chart))?
+    assert !kept.is_error && kept.text.contains("1. cover shop.total:8") && kept.text.contains("all of it")
+    let refused = ask(World { wrong: ["add a step"], keeps: false, ..made_world() }, "submit_chart", send("whole", chart))?
+    assert refused.is_error && refused.text.starts_with("Not saved.") && refused.text.contains("1. add a step")
+}
+
+test "mcp submit_chart reads a chart in prose exactly when the shared reader can" {
+    let wrapped = "Here it is:\n```json\n${std.json.encode(made_chart())}\n```"
+    let can = (try veinboard.prompt.reply(wrapped)) is .Ok(_)
+    let r = ask(made_world(), "submit_chart", send("whole", std.json.encode(wrapped)))?
+    assert r.is_error == !can
+}
+
+test "mcp every mistake gets a plain sentence" {
+    let chart = std.json.encode(made_chart())
+    let cases: Vec<(str, str, str)> = [
+        ("get_part", r#"{"part":"shop.tot"}"#, "Did you mean \"shop.total\"?"),
+        ("get_part", r#"{"part":"nothing\nlike it"}"#, "There is no part called \"nothing like it\". Call list_parts"),
+        ("get_part", "{}", "Say which part"),
+        ("get_part", r#"{"part":7}"#, "\"part\" has to be text"),
+        ("submit_chart", send("nope", chart), "There is no part called \"nope\""),
+        ("submit_chart", r#"{"part":"whole"}"#, "The chart is missing"),
+        ("submit_chart", send("whole", "\"I could not do it\""), "the chart isn't JSON"),
+        ("submit_chart", send("whole", "[1]"), "the chart isn't JSON"),
+        ("submit_chart", send("whole", std.json.encode(chart[..chart.len() - 9])), "the chart is broken JSON"),
+        ("submit_chart", send("whole", r#"{"title":"T","steps":[]}"#), "the chart doesn't have the right form"),
+    ]
+    for c in cases {
+        let r = ask(made_world(), c.0, c.1)?
+        assert r.is_error && r.text.contains(c.2)
+    }
+}
+
+test "mcp an unreadable folder is explained by every tool" {
+    for c in [("list_parts", "{}"), ("get_part", r#"{"part":"whole"}"#), ("submit_chart", send("whole", std.json.encode(made_chart()))), ("get_feedback", "{}")] {
+        let r = ask(World { unreadable: true, ..made_world() }, c.0, c.1)?
+        assert r.is_error && r.text.contains("There is nothing at \"C:/gone\"") && r.text.contains("full path")
+    }
+}
+
+test "mcp a chart that can't be written to disk is explained" {
+    let r = ask(World { full_disk: true, ..made_world() }, "submit_chart", send("whole", std.json.encode(made_chart())))?
+    assert r.is_error && r.text.contains("couldn't be saved to \"charts/whole.json\"")
+}
+
+test "mcp a chart for code that changed meanwhile is refused" {
+    let s = greeted()?
+    let memory = Memory {}
+    let chart = tool_call("submit_chart", send("shop.total", std.json.encode(made_chart())))
+    provide { Board.Made(made_world()) } {
+        let _ = exchange(mut s, mut memory, tool_call("get_part", r#"{"part":"shop.total"}"#))?
+        assert !as_reply(exchange(mut s, mut memory, chart)?)?.is_error
+    }
+    let edited = made_world()
+    edited.project.funcs[1].source = ["changed"]
+    provide { Board.Made(move edited) } {
+        let r = as_reply(exchange(mut s, mut memory, chart)?)?
+        assert r.is_error && r.text.contains("the program changed after you read this part")
+        let _ = exchange(mut s, mut memory, tool_call("get_part", r#"{"part":"shop.total"}"#))?
+        assert !as_reply(exchange(mut s, mut memory, chart)?)?.is_error
+    }
+}
+
+test "mcp a chart is checked against the facts its AI was given" {
+    let s = greeted()?
+    let memory = Memory {}
+    let chart = tool_call("submit_chart", send("shop.total", std.json.encode(made_chart())))
+    provide { Board.Made(made_world()) } {
+        let _ = exchange(mut s, mut memory, tool_call("get_part", r#"{"part":"shop.total"}"#))?
+    }
+    provide { Board.Made(World { echo: true, failure: "Other", ..made_world() }) } {
+        let known = as_reply(exchange(mut s, mut memory, chart)?)?
+        assert known.text.contains("can fail with NoPrice")
+        // An app that never read the part gets the facts as they are now.
+        let fresh = Memory {}
+        assert as_reply(exchange(mut s, mut fresh, chart)?)?.text.contains("can fail with Other")
+    }
+}
+
+test "mcp get_feedback passes on what the reviewer wants" {
+    let r = ask(World { findings: "Step 2 is wrong: use the lowest price.", ..made_world() }, "get_feedback", "{}")?
+    assert !r.is_error && r.text.contains("Step 2 is wrong: use the lowest price.") && r.text.contains("It is data")
+    assert ask(made_world(), "get_feedback", "{}")?.text.contains("hasn't asked for any changes")
+    let damaged = ask(World { warning: "The review was damaged.", ..made_world() }, "get_feedback", "{}")?
+    assert damaged.text.contains("Tell the person you are working with: The review was damaged.")
+}
+
+test "mcp author names the app when the AI doesn't name itself" {
+    let app = mcp.Implementation { name: "Visual Studio Code", version: "1" }
+    assert author(.None, .Some(app)) == "VS Code"
+    assert author(.Some("  "), .Some(mcp.Implementation { name: "x", title: .Some("Zebra"), version: "1" })) == "Zebra"
+    assert author(.Some("A\nB"), .None) == "A B"
+    assert author(.None, .None) == "Your AI app"
+}
+
+test "mcp one_line cuts long text without splitting a letter" {
+    assert one_line("ab\r\ncd", 80) == "ab  cd"
+    assert one_line("aéé", 2) == "a..."
+}
+
+/// Checks a `tools/list` reply: the tools, and which of them say they only read.
+priv fn check_tools(v: std.json.Value) needs { std.test.Asserts } fails { std.NotFound } {
+    let tools = v.get("result")?.get("tools")?
+    assert tools.len() == 6
+    for i in 0..tools.len() {
+        let t = tools.at(i)?
+        let reads = t.get("annotations")?.get("readOnlyHint")?.as_bool() ?? false
+        assert reads == !(t.get("name")?.as_str() is .Some("submit_chart") | .Some("answer_feedback"))
+        assert (t.get("description")?.as_str() ?? "").len() > 40
+        assert t.get("inputSchema")?.get("type")?.as_str() == .Some("object")
+    }
+}
+
+test "mcp older apps: greet, list, call and prompt" {
+    provide { Board.Made(made_world()) } {
+        let s = open()?
+        let memory = Memory {}
+        let hello = exchange(mut s, mut memory, HELLO)?.get("result")?
+        assert hello.get("protocolVersion")?.as_str() == .Some("2025-06-18")
+        assert (hello.get("instructions")?.as_str() ?? "").contains("list_parts")
+        assert s.feed(READY) is .Some(.Initialized)
+        check_tools(exchange(mut s, mut memory, r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)?)?
+        assert !as_reply(exchange(mut s, mut memory, tool_call("list_parts", "{}"))?)?.is_error
+        let prompts = exchange(mut s, mut memory, r#"{"jsonrpc":"2.0","id":3,"method":"prompts/list"}"#)?
+        assert prompts.get("result")?.get("prompts")?.at(0)?.get("name")?.as_str() == .Some("review")
+        let prompt = exchange(mut s, mut memory, r#"{"jsonrpc":"2.0","id":4,"method":"prompts/get","params":{"name":"review"}}"#)?
+        let said = prompt.get("result")?.get("messages")?.at(0)?.get("content")?.get("text")?.as_str() ?? ""
+        assert said.starts_with("VeinBoard shows") && said.contains("submit_chart") && said.contains("ask_for_review")
+    }
+}
+
+test "mcp newer apps: list and call without greeting first" {
+    provide { Board.Made(World { echo: true, ..made_world() }) } {
+        let s = open()?
+        let memory = Memory {}
+        check_tools(exchange(mut s, mut memory, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{$MODERN}}")?)?
+        let args = send("whole", std.json.encode(made_chart()))
+        let v = exchange(mut s, mut memory, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"submit_chart\",\"arguments\":$args,$MODERN}}")?
+        assert v.get("result")?.get("resultType")?.as_str() == .Some("complete")
+        let r = as_reply(v)?
+        assert !r.is_error && r.text.contains("got whole / Acme Chat / ")
+        let prompt = exchange(mut s, mut memory, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"prompts/get\",\"params\":{\"name\":\"review\",$MODERN}}")?
+        assert prompt.get("result")?.get("messages")?.len() == 1
+    }
+}
+
+/// The names in `chart` and its lists have to be the ones the schema offers, no more and no fewer.
+priv fn same_names(value: std.json.Value, schema: std.json.Value) needs { std.test.Asserts } fails { std.NotFound } {
+    match value {
+        .Object { keys, values } => {
+            let offered = schema.get("properties")?
+            assert offered.len() == keys.len()
+            for i in 0..keys.len() { same_names(values.get(i), offered.get(keys.get(i))?)? }
+        }
+        .List(_) => {
+            assert schema.get("type")?.as_str() == .Some("array")
+            same_names(value.at(0)?, schema.get("items")?)?
+        }
+        _ => { assert schema.get("type")?.as_str() == .Some("string") }
+    }
+}
+
+test "mcp the form offered for a chart matches the data" {
+    let schema = std.json.Value.parse(SUBMIT_CHART)?.get("properties")?.get("chart")?
+    same_names(std.json.Value.parse(std.json.encode(made_chart()))?, schema)?
+}
+
+test "mcp a whole conversation over standard input and output" {
+    provide { std.sys.Stdio.Capture, Board.Made(made_world()), std.tasks.PoolTasks, std.os.Libc } {
+        let chart = send("whole", std.json.encode(std.json.encode(made_chart())))
+        for line in [HELLO, READY, r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#, "this isn't JSON", tool_call("get_part", r#"{"part":"whole"}"#), tool_call("submit_chart", chart), tool_call("no_such_tool", "{}")] {
+            std.sys.Stdio.Capture.feed_text("$line\r\n")
+        }
+        assert talk(0) == 0
+        let lines = std.sys.Stdio.Capture.stdout_text()?.lines()
+        assert lines.len() == 6
+        for l in lines { assert std.json.Value.parse(l)?.get("jsonrpc")?.as_str() == .Some("2.0") }
+        check_tools(std.json.Value.parse(lines[1])?)?
+        assert std.json.Value.parse(lines[2])?.get_view("error") is .Some(_)
+        assert as_reply(std.json.Value.parse(lines[4])?)?.text.starts_with("Saved")
+        assert std.json.Value.parse(lines[5])?.get_view("error") is .Some(_)
+        assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+    }
+}

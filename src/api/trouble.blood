@@ -1,0 +1,179 @@
+/// What went wrong, in words a person can act on.
+namespace veinboard.api
+
+/// The text in `n[key]`, or "".
+priv fn text_of(n: std.json.DocNode, key: str) -> str {
+    if n.get(key) is .Some(v) { v.as_str() ?? "" } else { "" }
+}
+
+/// What a server said about a problem. The shapes differ: OpenAI, Anthropic and Ollama send
+/// `{"error": {"message": ..}}`, LM Studio `{"error": ".."}`, vLLM `{"message": ..}`, and Gemini
+/// wraps its own in a list.
+priv struct Said {
+    text: str
+    /// Every short name given for the problem, such as "insufficient_quota", in lower case.
+    codes: str
+}
+
+priv fn said(body: str) -> Said {
+    let doc = std.json.Doc.parse(body) catch { std.json.Bad { .. } => return Said { text: "", codes: "" } }
+    let root = doc.root().at(0) ?? doc.root()
+    let e = root.get("error") ?? root
+    if e.as_str() is .Some(text) { return Said { text, codes: "" } }
+    let codes = "${text_of(e, "type")} ${text_of(e, "code")} ${text_of(e, "status")}"
+    if e.get("details") is .Some(d) { codes.push(" ${text_of(d, "error_code")}") }
+    Said { text: text_of(e, "message"), codes: std.text.ascii_lower_str(codes) }
+}
+
+/// The status a reply really means. OpenRouter can report a failure inside a reply marked 200.
+priv fn real_status(reply: Reply) -> u64 {
+    if reply.status != 200 { return reply.status }
+    let doc = std.json.Doc.parse(reply.body) catch { std.json.Bad { .. } => return 200 }
+    let root = doc.root()
+    let e = root.get("error") ?? return 200
+    if e.is_null() || root.get("choices") is .Some(_) { return 200 }
+    let code = if e.get("code") is .Some(c) { c.as_u64() ?? 0 } else { 0 }
+    if code >= 400 && code < 600 { code } else { 500 }
+}
+
+priv fn has_any(text: str, needles: Vec<str>) -> bool {
+    for n in needles {
+        if text.contains(n) { return true }
+    }
+    false
+}
+
+/// Explains a reply that isn't an answer.
+priv fn trouble(s: Server, status: u64, body: str) -> veinboard.AiError {
+    let what = said(body)
+    let all = "${std.text.ascii_lower_str(what.text)} ${what.codes}"
+    let name = s.name.clone()
+    if status == 402 || has_any(all, ["insufficient_quota", "insufficient credit", "insufficient balance", "credit balance", "billing_hard_limit", "billing_not_active", "billing_error", "enforced_spend_limit_reached", "api usage limits"]) {
+        return veinboard.AiError { message: "Your account with $name is out of credit or has reached its spending limit. Add credit or raise the limit there, then try again, or choose another AI." }
+    }
+    if status == 401 || ((status == 400 || status == 403) && has_any(all, ["api key", "api_key"])) {
+        return veinboard.AiError { message: if s.key.is_empty() { "$name needs an API key. Add one in the AI settings, then try again." } else { "$name didn't accept the API key. Check that it's complete and still active, then add it again in the AI settings." } }
+    }
+    if status == 403 {
+        return with_words(s, "$name doesn't allow this key to do that. Check what the key may use, or choose another model.", what.text)
+    }
+    if status == 413 || has_any(all, ["context_length", "context length", "context window", "context size", "maximum context", "prompt is too long", "request_too_large"]) {
+        return too_long(s)
+    }
+    if (status == 400 || status == 404) && (all.contains("model_not_found") || (all.contains("model") && has_any(all, ["not found", "not_found", "not exist", "not a valid model", "invalid model", "unknown model", "no such model"]))) {
+        return veinboard.AiError { message: "$name doesn't have the model “${s.model}”, or your key can't use it. Choose another model in the AI settings." }
+    }
+    if status == 404 || (status >= 300 && status < 400) {
+        return veinboard.AiError { message: "$name didn't answer at this web address. Correct it in the AI settings, then try again." }
+    }
+    if status == 429 {
+        return with_words(s, "$name is getting too many requests, or you've used up your allowance for now. Wait a minute, then try again.", what.text)
+    }
+    if is_passing(status) {
+        return with_words(s, if s.address.local { "$name ran into a problem. Restart it, or choose a smaller model, then try again." } else { "$name is having trouble right now. Try again in a few minutes, or choose another AI." }, what.text)
+    }
+    with_words(s, "$name couldn't take the question. Try again, or choose another model.", what.text)
+}
+
+/// Explains why curl got no reply at all. The numbers are curl's exit codes.
+priv fn curl_trouble(s: Server, code: u64, err: str, seconds: u64) -> veinboard.AiError {
+    let name = s.name.clone()
+    if code == 28 && err.contains("Operation timed out") { return too_slow(name, seconds) }
+    let message = match code {
+        6 | 7 | 28 => if s.address.local { "$name isn't running. Start it, then try again." } else { "Can't reach $name. Check your internet connection, then try again." }
+        35 | 51 | 53 | 54 | 58 | 59 | 60 | 66 | 77 | 80 | 82 | 83 | 90 | 91 => "Can't make a protected connection to $name. Check the web address, and this computer's date and time. On a work network, ask who runs it."
+        52 | 55 | 56 | 18 => "$name closed the connection before it finished answering. Try again."
+        _ => "Couldn't ask $name because the connection failed (curl error $code). Try again."
+    }
+    veinboard.AiError { message }
+}
+
+priv fn no_curl(missing: bool) -> veinboard.AiError {
+    veinboard.AiError { message: if missing { "VeinBoard needs a free program called curl to reach this AI, and it isn't on this computer. Install curl, then try again." } else { "VeinBoard couldn't start curl, the program it uses to reach this AI. Try again." } }
+}
+
+priv fn no_key(label: str, variable: str) -> veinboard.AiError {
+    let who = if label.trim().is_empty() { "your AI" } else { label.trim() }
+    veinboard.AiError { message: "There's no API key for $who. Add one in the AI settings, or put it in the $variable environment variable and start VeinBoard again." }
+}
+
+priv fn too_slow(name: str, seconds: u64) -> veinboard.AiError {
+    let limit = if seconds >= 120 && seconds % 60 == 0 { "${seconds / 60} minutes" } else if seconds == 1 { "1 second" } else { "$seconds seconds" }
+    veinboard.AiError { message: "$name didn't finish within $limit. Try again, or choose a faster model." }
+}
+
+priv fn unreadable(s: Server) -> veinboard.AiError {
+    veinboard.AiError { message: "${s.name} sent back something VeinBoard can't read. Check the web address in the AI settings, then try again." }
+}
+
+priv fn empty(s: Server) -> veinboard.AiError {
+    veinboard.AiError { message: "${s.name} sent back an empty answer. Try again, or choose another model." }
+}
+
+priv fn declined(s: Server) -> veinboard.AiError {
+    veinboard.AiError { message: "${s.name} declined to answer. Try again, or choose another model." }
+}
+
+priv fn cut_off(s: Server) -> veinboard.AiError {
+    veinboard.AiError { message: "${s.name} ran out of room before it finished answering. Explain a smaller part, or choose a model that can write more." }
+}
+
+priv fn too_long(s: Server) -> veinboard.AiError {
+    veinboard.AiError { message: "This is too much for ${s.name} to read at once. Explain a smaller part, or choose a model that can read more." }
+}
+
+/// `sentence`, then what the server said when that is short enough to help.
+priv fn with_words(s: Server, sentence: str, text: str) -> veinboard.AiError {
+    let words = without_keys(text, s.key).trim()
+    if words.is_empty() || words.len() > 200 { return veinboard.AiError { message: sentence.clone() } }
+    veinboard.AiError { message: "$sentence It said: “$words”" }
+}
+
+/// `text` on one line, with `key` and anything else that looks like a key taken out.
+priv fn without_keys(text: str, key: str) -> str {
+    let plain = if key.is_empty() { text.clone() } else { text.replace(key, REMOVED) }
+    let bytes = std.bytes.of_str(plain)
+    let out = std.bytes.Bytes.with_capacity(plain.len())
+    let i: u64 = 0
+    while i < bytes.len() {
+        let from = i
+        while i < bytes.len() && is_key_byte(bytes[i]) { i += 1 }
+        if i > from {
+            let word = plain[from..i]
+            out.push_str(if looks_like_key(word) { REMOVED } else { word })
+        } else {
+            out.push_byte(if bytes[i] < ' ' || bytes[i] == 127 { ' ' } else { bytes[i] })
+            i += 1
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv const REMOVED: str = "(key removed)"
+
+/// Services often show part of a key with stars.
+priv fn is_key_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '*' }
+
+priv fn looks_like_key(word: str) -> bool {
+    let low = std.text.ascii_lower_str(word)
+    for start in ["sk-", "sk_", "pk-", "rk-", "gsk_", "xai-", "aiza", "hf_", "eyj"] {
+        if low.len() > 7 && low.starts_with(start) { return true }
+    }
+    // A long unbroken run of letters and digits. Model names have breaks in them.
+    let run: u64 = 0
+    let digit = false
+    let letter = false
+    for b in std.bytes.of_str(low) {
+        if b == '-' {
+            run = 0
+            digit = false
+            letter = false
+            continue
+        }
+        run += 1
+        if std.text.is_ascii_digit(b) { digit = true }
+        if std.text.is_ascii_alpha(b) { letter = true }
+        if run >= 20 && digit && letter { return true }
+    }
+    false
+}

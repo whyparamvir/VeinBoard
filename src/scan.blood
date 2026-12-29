@@ -1,0 +1,116 @@
+/// Finds the functions in a folder of Blood code.
+namespace veinboard.scan
+
+/// What has been read so far.
+priv struct Found {
+    project: veinboard.Project
+    /// The ids taken, tests included.
+    used: Set<str>
+    /// Ids of the functions a program can start in.
+    mains: Vec<str>
+}
+
+/// The functions and problems in one file's text.
+priv fn source(file: str, text: str) -> veinboard.Project {
+    let found = nothing("")
+    add(mut found, file, text)
+    finish(move found, "")
+}
+
+/// Everything under `root`, which is a folder or a single `.blood` file.
+pub fn project(root: str) -> veinboard.Project needs { std.sys.Fs } fails { std.sys.IoError } {
+    let top = std.sys.Fs.resolve(root)?
+    let name = std.path.file_name_in(std.path.host_flavor(), top) ?? top.clone()
+    let found = nothing(name)
+    if !(std.sys.Fs.stat(top)?.kind is .Dir) {
+        add_bytes(mut found, name, std.sys.Fs.read(top)?)
+        return finish(move found, "")
+    }
+    for file in blood_files(top, mut found.project.problems)? {
+        try { add_bytes(mut found, file, std.sys.Fs.read(std.path.join(top, file))?) } catch {
+            std.sys.IoError { .. } => {
+                found.project.files.push(file.clone())
+                report(mut found.project.problems, file, 1, "This file could not be opened, so nothing in it was read.")
+            }
+        }
+    }
+    let manifest = std.path.join(top, "package.blood")
+    let wanted = if std.sys.Fs.exists(manifest)? {
+        veinboard.scan.items.entry(std.text.from_utf8_lossy(std.sys.Fs.read(manifest)?))
+    } else { "" }
+    finish(move found, wanted)
+}
+
+/// The `.blood` files under `top`, sorted, relative to it, with forward slashes.
+priv fn blood_files(top: str, mut problems: Vec<veinboard.Problem>) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files: Vec<str> = []
+    let folders: Vec<str> = [""]
+    while (try folders.pop()).ok() is .Some(folder) {
+        let entries = if folder == "" { std.sys.Fs.list(top)? } else { std.sys.Fs.list(std.path.join(top, folder))? }
+        for e in entries {
+            let path = if folder == "" { e.name.clone() } else { "$folder/${e.name}" }
+            let is_blood = e.name.ends_with(".blood")
+            let skip = e.name.starts_with(".") || e.name == "target" || e.name == "node_modules"
+            if e.kind is .Dir {
+                if !skip { folders.push(path) }
+            } else if is_blood {
+                if e.name != "package.blood" && e.name != "workspace.blood" { files.push(path) }
+            } else if e.kind is .Symlink && !skip && leads_to_folder(std.path.join(top, path)) {
+                // Following it could go round in circles.
+                report(mut problems, path, 1, "This is a link to another folder, so nothing in it was read.")
+            }
+        }
+    }
+    files.sort()
+    files
+}
+
+priv fn leads_to_folder(link: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(std.sys.Fs.resolve(link)?)?.kind is .Dir } catch { std.sys.IoError { .. } => false }
+}
+
+/// Adds a file whose text may be damaged.
+priv fn add_bytes(mut found: Found, file: str, bytes: Vec<u8>) {
+    try { std.bytes.validate_utf8(bytes)? } catch {
+        std.Malformed { at } => {
+            let line: u64 = 1
+            for i in 0..at { if bytes[i] == '\n' { line += 1 } }
+            report(mut found.project.problems, file, line, "Some characters on this line are damaged, so they may look wrong.")
+        }
+    }
+    add(mut found, file, std.text.from_utf8_lossy(bytes))
+}
+
+/// Adds one file's functions, giving a repeated id "#2", "#3" and so on.
+priv fn add(mut found: Found, file: str, text: str) {
+    let read = veinboard.scan.items.read(file, text)
+    found.project.files.push(file.clone())
+    for i in 0..read.funcs.len() {
+        let f = read.funcs[i].clone()
+        let n: u64 = 2
+        while !found.used.insert(f.id.clone()) {
+            f.id = "${read.funcs[i].id}#$n"
+            n += 1
+        }
+        if read.mains.contains(i) { found.mains.push(f.id.clone()) }
+        found.project.funcs.push(f)
+    }
+    if read.problem is .Some(p) { found.project.problems.push(p.clone()) }
+}
+
+priv fn report(mut problems: Vec<veinboard.Problem>, file: str, line: u64, message: str) {
+    problems.push(veinboard.Problem { file: file.clone(), line, message: message.clone() })
+}
+
+priv fn nothing(name: str) -> Found {
+    let project = veinboard.Project { name: name.clone(), files: [], funcs: [], problems: [], entry: "" }
+    Found { project, used: Set.new(), mains: [] }
+}
+
+/// Settles where a run starts: `wanted` when there is such a function, else the only `main`.
+priv fn finish(move found: Found, wanted: str) -> veinboard.Project {
+    let Found { project, mains, .. } = found
+    for f in project.funcs { if f.id == wanted && !f.is_test { project.entry = wanted.clone() } }
+    if project.entry == "" && mains.len() == 1 { project.entry = mains[0].clone() }
+    project
+}

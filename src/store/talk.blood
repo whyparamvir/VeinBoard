@@ -1,0 +1,160 @@
+/// What goes back and forth between the reviewer and a connected coding agent.
+///
+/// The feedback and its answers are in the review. What was sent, and which agents are there, only
+/// matters on this computer, so it is in `jobs/live`, which git ignores.
+namespace veinboard.store
+
+/// How long an agent counts as connected after it last reported itself.
+const GONE_MS: u64 = 12_000
+
+priv fn sent_file(dir: str) -> str { "$dir/jobs/live/sent.json" }
+
+/// What the reviewer last sent, whether or not an agent has read it.
+pub fn load_sent(root: str) -> Option<veinboard.Sent> needs { std.sys.Fs } {
+    let dir = folder(root) catch { std.sys.IoError { .. } => return .None }
+    if look<veinboard.Sent>(sent_file(dir)) is .Good(s) { .Some(s.clone()) } else { .None }
+}
+
+/// What an agent still has to deal with: ids of feedback, and "<part>/<step>" for steps marked wrong.
+pub fn open_items(review: veinboard.Review) -> Vec<str> {
+    let out = [f.id.clone() for f in review.feedback if f.state == ""]
+    for m in review.marks { if m.verdict == "wrong" { out.push("${m.part}/${m.step}") } }
+    out
+}
+
+/// Sends the review to the coding agent: everything open, or that nothing has to change.
+pub fn send_review(root: str) -> veinboard.Sent needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = ready(root)?
+    let held = hold(dir)?
+    defer std.sys.Fs.Lock.release(move held)
+    let review = held_review(dir)?
+    let items = open_items(veinboard.Review { marks: review.marks.clone(), feedback: review.feedback.clone() })
+    let next = held_next(dir)?
+    next.what = if items.is_empty() { "right" } else { "feedback" }
+    next.items = items
+    held_save(sent_file(dir), next)?
+    next
+}
+
+/// Asks the coding agent to explain `part`.
+pub fn send_explain(root: str, part: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = ready(root)?
+    let held = hold(dir)?
+    defer std.sys.Fs.Lock.release(move held)
+    let next = held_next(dir)?
+    if !next.explain.contains(part) { next.explain.push(part.clone()) }
+    held_save(sent_file(dir), next)?
+}
+
+/// Takes back a request to explain `part` that no agent has read yet.
+pub fn unsend_explain(root: str, part: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = ready(root)?
+    let held = hold(dir)?
+    defer std.sys.Fs.Lock.release(move held)
+    let .Some(sent) = held_load<veinboard.Sent>(sent_file(dir))? else { return }
+    if !sent.taken_by.is_empty() || !sent.explain.contains(part) { return }
+    sent.explain.retain { p => p != part }
+    // With nothing left in it, no agent should be woken for it.
+    if sent.explain.is_empty() && sent.what.is_empty() { sent.taken_by = "nobody" }
+    held_save(sent_file(dir), sent)?
+}
+
+/// The next sending. What no agent has read yet is still in it.
+priv fn held_next(dir: str) -> veinboard.Sent needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(last) = held_load<veinboard.Sent>(sent_file(dir))? else {
+        return veinboard.Sent { number: 1, what: "", explain: [], items: [], taken_by: "" }
+    }
+    if last.taken_by.is_empty() { return veinboard.Sent { number: last.number + 1, ..last } }
+    // What the agent already has stays listed, so the board can tell what came after it.
+    veinboard.Sent { number: last.number + 1, what: "", explain: [], items: last.items.clone(), taken_by: "" }
+}
+
+/// What was sent and not read yet, now marked as read by `name`. Each sending is handed out once.
+pub fn take_sent(root: str, name: str) -> Option<veinboard.Sent> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(there) = load_sent(root) else { return .None }
+    if !there.taken_by.is_empty() { return .None }
+    let dir = ready(root)?
+    let held = hold(dir)?
+    defer std.sys.Fs.Lock.release(move held)
+    let .Some(sent) = held_load<veinboard.Sent>(sent_file(dir))? else { return .None }
+    if !sent.taken_by.is_empty() { return .None }
+    sent.taken_by = if name.is_empty() { "Your AI app" } else { name.clone() }
+    held_save(sent_file(dir), sent)?
+    for part in sent.explain {
+        let path = job_file(dir, part)
+        if held_load<veinboard.Job>(path)? is .Some(j) && j.state == "asked" {
+            held_save(path, veinboard.Job { message: "${sent.taken_by} is explaining this", ..j.clone() })?
+        }
+    }
+    .Some(sent)
+}
+
+/// Records an agent's answer to a piece of feedback: "done", or "question" when it needs to know
+/// more. Returns false when that feedback is gone.
+pub fn answer_feedback(root: str, id: str, by: str, state: str, text: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if state != "done" && state != "question" { fail std.sys.io(.Invalid, "status") }
+    talk_on(root, id, veinboard.Said { by: by.clone(), text: trimmed(text) }, state)?
+}
+
+/// Records the reviewer's reply to an agent, which makes the feedback something to change again.
+/// Returns false when that feedback is gone.
+pub fn reply_feedback(root: str, id: str, text: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    talk_on(root, id, veinboard.Said { by: "", text: trimmed(text) }, "")?
+}
+
+priv fn talk_on(root: str, id: str, move said: veinboard.Said, state: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if said.text.is_empty() { fail std.sys.io(.Invalid, "text") }
+    let dir = ready(root)?
+    let held = hold(dir)?
+    defer std.sys.Fs.Lock.release(move held)
+    let review = held_review(dir)?
+    let .Some(i) = review.feedback.find_index { f => f.id == id } else { return false }
+    review.feedback[i].talk.push(said)
+    review.feedback[i].state = state.clone()
+    held_save(review_file(dir), review)?
+    // Reopened feedback is new to the agent, even though it had it before.
+    if state.is_empty() && held_load<veinboard.Sent>(sent_file(dir))? is .Some(s) && s.items.contains(id) {
+        let sent = s.clone()
+        sent.items.retain { other => other != id }
+        held_save(sent_file(dir), sent)?
+    }
+    true
+}
+
+/// Reports a connected agent. Every connection has its own file, named after its process.
+pub fn save_agent(root: str, pid: u64, agent: veinboard.Agent) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = ready(root)?
+    std.sys.Fs.write_atomic("$dir/jobs/live/agent-$pid.json", std.bytes.of_str(std.json.encode(agent)))?
+}
+
+/// The agent to tell people about: one that waits for them, else the last one seen. Forgets agents
+/// that have been gone for a day.
+pub fn load_agent(root: str, now: u64) -> Option<veinboard.Agent> needs { std.sys.Fs } {
+    let dir = folder(root) catch { std.sys.IoError { .. } => return .None }
+    let live = "$dir/jobs/live"
+    let all = std.sys.Fs.list(live) catch { std.sys.IoError { .. } => return .None }
+    let best: Option<veinboard.Agent> = .None
+    for e in all {
+        if !e.name.starts_with("agent-") || !e.name.ends_with(".json") { continue }
+        let .Good(a) = look<veinboard.Agent>("$live/${e.name}") else { continue }
+        if now > a.seen_ms + 86_400_000 { let _ = try std.sys.Fs.remove("$live/${e.name}"); continue }
+        let agent = a.clone()
+        agent.waiting = agent.waiting && is_here(agent, now)
+        let better = if best is .Some(b) { (agent.waiting && !b.waiting) || (agent.waiting == b.waiting && agent.seen_ms > b.seen_ms) } else { true }
+        if better { best = .Some(agent) }
+    }
+    best
+}
+
+/// Whether an agent is still connected.
+pub fn is_here(agent: veinboard.Agent, now: u64) -> bool { now <= agent.seen_ms + GONE_MS }
+
+/// Changes whenever a chart or the review does, so an open page knows when to look again.
+pub fn stamp(root: str) -> str needs { std.sys.Fs } {
+    let dir = folder(root) catch { std.sys.IoError { .. } => return "" }
+    "${changed("$dir/charts")} ${changed(review_file(dir))}"
+}
+
+priv fn changed(path: str) -> str needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(path)) { .Ok(s) => "${s.modified.ns}", .Err(_) => "" }
+}

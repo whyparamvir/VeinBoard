@@ -1,0 +1,1567 @@
+/// Made by `blood run veinboard.bundle.main` from `web/`. Don't edit.
+namespace veinboard.assets
+
+pub fn get(name: str) -> Option<str> {
+    match name {
+        "board.js" => .Some(r####"// The flowchart, and moving around the program. See "The page" in the design document.
+(() => {
+  const { el } = bb, $ = id => document.getElementById(id), root = $('chart'), board = $('board-screen');
+  const shape = (tag, set) => { const e = document.createElementNS('http://www.w3.org/2000/svg', tag); for (const k in set) e.setAttribute(k, set[k]); return e; };
+  const button = (cls, text, onclick) => Object.assign(el('button', cls, text), { type: 'button', onclick });
+  const unseen = text => el('span', 'unseen', text); // for screen readers
+  const plural = (n, one) => `${n} ${one}${n === 1 ? '' : 's'}`;
+  const openAi = () => bb.emit('open-ai');
+
+  // What the page knows.
+  let state = { project: { name: '' }, settings: { kind: '', label: '' }, parts: [], problems: [], warning: '' };
+  let at = { part: 'whole', trail: [] }; // the part on screen, and the parts looked through to get here
+  let data = null, trouble = null;       // the last chart reply, or what went wrong: {text, retry}
+  // What is drawn.
+  let order = [], steps = new Map(), boxes = new Map(), seen = '', drawn = '', newsKey = '';
+  // What is selected. Shift reaches from `anchor`, on top of `base`.
+  let picked = new Set(), anchor = '', base = new Set(), cursor = '', several = false;
+  let loads = 0, timer = 0, clock = 0, checkedAt = 0, ours = false, sending = '';
+  const began = new Map();
+
+  // The fixed parts of the page.
+  const top = el('div', 'top'), trail = el('nav', 'trail'), partsButton = button('link', '', () => partsOpen(partsBox.hidden));
+  const partsBox = el('div', 'parts'), find = el('input', 'field'), found = el('div', 'found');
+  const title = el('h2', 'poster'), gist = el('p', 'gist'), by = el('p', 'by quiet'), news = el('div', 'news'), said = unseen('');
+  const bar = el('div', 'bar'), progress = el('span', 'progress quiet'), count = el('span', 'count'), clear = button('link', 'Clear', () => pick([]));
+  const severalButton = button('plain-button', 'Select several', () => setSeveral(!several)), flowBox = el('div', 'flow-box');
+  trail.setAttribute('aria-label', 'Where you are');
+  partsButton.setAttribute('aria-expanded', 'false'); partsButton.setAttribute('aria-controls', 'all-parts');
+  partsBox.id = 'all-parts'; partsBox.hidden = true; partsBox.setAttribute('role', 'group'); partsBox.setAttribute('aria-label', 'All parts of the program');
+  find.type = 'search'; find.placeholder = 'Find a part'; find.setAttribute('aria-label', 'Find a part'); find.oninput = () => paintParts();
+  title.tabIndex = -1; news.setAttribute('role', 'status'); said.setAttribute('role', 'status'); count.setAttribute('aria-live', 'polite');
+  severalButton.setAttribute('aria-pressed', 'false');
+  partsBox.append(find, found); top.append(trail, partsButton, partsBox);
+  bar.append(progress, severalButton, count, clear); bar.hidden = true;
+  const note = el('p', 'by quiet');
+  root.append(top, title, gist, by, note, news, said, bar, flowBox);
+  const notices = el('div', 'board-notices'); $('notices').append(notices);
+
+  // ---- Names ----
+  const partOf = id => state.parts.find(p => p.id === id);
+  const nameOf = id => id === 'whole' ? 'Whole program' : partOf(id)?.title || 'This part';
+  const canOpen = step => !!step?.opens && step.opens !== at.part && (!state.parts.length || !!partOf(step.opens));
+  const verdicts = () => new Map((data?.marks || []).filter(m => m.part === at.part).map(m => [m.step, m.verdict]));
+  const checkedIn = marks => order.filter(id => marks.get(id) === 'right' || marks.get(id) === 'wrong').length;
+
+  // ---- Drawing the chart ----
+  // Steps nested by the repeat they happen inside. A step that names no earlier repeat stays at the top.
+  function nest(list) {
+    const top = [], repeats = new Map();
+    for (const step of list) {
+      const node = { step, inner: [] };
+      (repeats.get(step.inside) || top).push(node);
+      if (step.kind === 'repeat') repeats.set(step.id, node.inner);
+    }
+    return top;
+  }
+  const NOTES = { uses: ['in', 'Uses '], sends: ['', 'Sends to '], stops: ['stop', 'Stops the program: '], crashes: ['stop crash', 'Crashes the program: '], answer: ['', 'Answer: '] };
+  const KINDS = { question: 'Question.', repeat: 'Repeats the steps inside it.', end: 'The end.' };
+  function drawNote(note) {
+    const [cls, spoken] = NOTES[note.kind] || NOTES.answer, li = el('li', cls);
+    li.append(unseen(spoken), note.text);
+    // Red never says it alone: when the words don't tell that it stops or crashes, they are added.
+    const word = { stops: 'stops', crashes: 'crashes' }[note.kind];
+    if (word && !new RegExp(word.slice(0, 4), 'i').test(note.text)) li.append(` (${word})`);
+    return li;
+  }
+  function drawFlow(nodes) {
+    const list = el('ol', 'flow');
+    for (const { step, inner } of nodes) {
+      const early = step.kind === 'end' && step !== nodes.at(-1).step; // the work can finish here, or go on past it
+      const li = el('li', 'item'), into = el('div', 'into'), row = el('div', 'row'), n = order.length, told = [];
+      const box = button('box' + (step.kind === 'question' || step.kind === 'end' ? ' round' : ''), null, e => clicked(e, step.id));
+      if (step.label) { const lab = el('span', 'lab', step.label); lab.id = 'into-' + n; told.push(lab.id); lab.prepend(unseen('When: ')); into.append(lab); }
+      box.append(el('b', '', step.title), el('span', 'signs')); if (step.detail) box.append(el('small', '', step.detail));
+      if (KINDS[step.kind]) box.append(unseen(' ' + (early ? 'The work can end here.' : KINDS[step.kind])));
+      box.append(el('small', 'again'));
+      box.onmousedown = e => { if (e.shiftKey) e.preventDefault(); }; // keeps Shift from selecting text
+      box.dataset.step = step.id; row.append(box); order.push(step.id); steps.set(step.id, step); boxes.set(step.id, box);
+      if (step.notes?.length) {
+        const side = el('ul', 'side'); side.id = 'notes-' + n; told.push(side.id);
+        side.append(...step.notes.map(drawNote)); row.append(side); li.classList.add('noted');
+      }
+      if (told.length) box.setAttribute('aria-describedby', told.join(' '));
+      if (canOpen(step)) { const look = button('look link', 'look inside', () => lookInside(step.id)); look.setAttribute('aria-label', `look inside: ${step.title}`); row.append(look); li.classList.add('opens'); }
+      li.append(into, row); if (early) li.classList.add('early');
+      if (inner.length) { const loop = el('div', 'loop'), flow = drawFlow(inner); flow.setAttribute('aria-label', 'Repeated steps'); loop.append(flow); li.append(loop); li.classList.add('repeats'); }
+      list.append(li);
+    }
+    return list;
+  }
+  function draw() {
+    order = []; steps = new Map(); boxes = new Map();
+    const chart = data?.saved?.chart;
+    flowBox.replaceChildren(...(chart ? [drawFlow(nest(chart.steps))] : []));
+    flowBox.firstChild?.classList.add('outer');
+  }
+  const drop = part => { // the drop that fills as steps are checked
+    const d = 'M13 0 24 18a13 13 0 1 1-22 0Z', e = shape('svg', { viewBox: '-1 -1 28 41', 'aria-hidden': 'true' }), clip = shape('clipPath', { id: 'filled' });
+    clip.append(shape('rect', { x: -1, y: 38 - 38 * part, width: 28, height: 41 }));
+    e.append(clip, shape('path', { d, class: 'full', 'clip-path': 'url(#filled)' }), shape('path', { d, class: 'rim' }));
+    return e;
+  };
+  function paintMarks() {
+    const marks = verdicts(), said = new Set();
+    // A chart written again can give an old number to a new step, so the title has to match too.
+    for (const f of data?.feedback || []) f.steps.forEach((id, i) => { if (!f.titles?.[i] || f.titles[i] === steps.get(id)?.title) said.add(id); });
+    for (const [id, box] of boxes) {
+      const verdict = marks.get(id), signs = box.querySelector('.signs'), again = box.querySelector('.again');
+      signs.replaceChildren(); again.textContent = verdict === 'again' ? 'Check again' : ''; again.hidden = verdict !== 'again';
+      if (said.has(id)) {
+        const bubble = shape('svg', { viewBox: '0 0 16 15', 'aria-hidden': 'true' }); bubble.append(shape('path', { d: 'M1.5 1.5h13v8.5H7l-3 3v-3H1.5z' }));
+        const sign = el('span', 'said'); sign.title = 'Has feedback'; sign.append(bubble, unseen(' Has feedback.')); signs.append(sign);
+      }
+      if (verdict === 'right' || verdict === 'wrong') { const right = verdict === 'right', m = el('span', 'mark'), sign = el('span', '', right ? '✓' : '✗'); sign.setAttribute('aria-hidden', 'true'); m.append(sign, unseen(right ? ' Marked right.' : ' Marked wrong.')); signs.append(m); }
+    }
+    // Stays in view on a long chart, so it also says when the chart can't be relied on.
+    const n = checkedIn(marks), doubt = data?.state === 'old' ? ', code changed' : data?.saved?.issues?.length ? ', chart has gaps' : '';
+    progress.replaceChildren(drop(order.length ? n / order.length : 0), `${n} of ${order.length} checked${doubt}`);
+  }
+  function paintPicked() {
+    for (const [id, box] of boxes) { box.setAttribute('aria-pressed', picked.has(id)); box.tabIndex = id === (cursor || order[0]) ? 0 : -1; }
+    const show = several || picked.size > 1;
+    count.textContent = show ? `${picked.size} selected` : ''; clear.hidden = !show || !picked.size;
+  }
+
+  // ---- Words around the chart ----
+  // An address on this computer, and not one of the cloud models a local server can pass questions on to.
+  function staysHere(ai) {
+    if (ai.kind !== 'api' || /cloud$/i.test(ai.model || '')) return false;
+    try { return /^(localhost|127(\.\d+){3}|\[::1\])$/.test(new URL(ai.base_url).hostname); } catch { return false; }
+  }
+  // A connected coding agent explains parts too, unless the person chose another AI.
+  const helper = () => ['', 'mcp'].includes(state.settings.kind) && ['waiting', 'working'].includes(bb.agent?.state) ? bb.agent.name : '';
+  const aiName = () => helper() || state.settings.label || 'your AI';
+  const sends = again => staysHere(state.settings) ? 'The code stays on this computer.' : `${again ? 'Explaining it again sends the code to' : 'To do this, the code is sent to'} ${aiName()}.`;
+  const part = () => at.part === 'whole' ? 'the whole program' : `“${nameOf(at.part)}”`;
+  // Text and buttons for asking (again). An app connected with MCP can only be asked in that app.
+  function asking(again) {
+    const kind = helper() ? 'agent' : state.settings.kind;
+    if (!kind) return ['You choose which AI does it. The code is sent to that AI, unless it runs on this computer.', button('main-button', `Choose an AI to explain this${again ? ' again' : ''}`, openAi)];
+    if (kind === 'mcp') return [`Ask your AI app to explain ${part()} with VeinBoard${again ? ' again' : ''}. It gets the code from VeinBoard, and the chart then appears here.`, button('link', 'Choose another AI', openAi)];
+    return [sends(again) + (again ? '' : ' It can take a few minutes.'), button(again ? 'plain-button' : 'main-button', again ? 'Explain again' : 'Explain this', explain), ...(again ? [] : [button('link', 'Choose another AI', openAi)])];
+  }
+  function newsBox(cls, lead, ...rest) {
+    const box = el('div', 'news-box ' + cls), acts = el('div', 'acts');
+    if (lead) box.append(el('p', 'lead', lead));
+    for (const r of rest) if (typeof r === 'string') box.append(el('p', 'quiet', r)); else if (r?.tagName === 'BUTTON') acts.append(r); else if (r) box.append(r);
+    if (acts.childElementCount) box.append(acts);
+    return box;
+  }
+  function paintNews(held = news.contains(document.activeElement)) { // `held`: the button that had the focus is about to go
+    const { job, saved } = data || {}, issues = saved?.issues || [], old = data?.state === 'old' && !!saved;
+    const working = !trouble && job?.state === 'working', failed = !trouble && job?.state === 'failed', none = !!data && !saved;
+    const { label, base_url, model } = state.settings, kind = helper() ? 'agent' : state.settings.kind;
+    const key = JSON.stringify([at.part, nameOf(at.part), trouble?.text, working && job.message, failed && job.message, none, old, issues, kind, aiName(), label, base_url, model]);
+    if (key === newsKey) return;
+    newsKey = key; clearInterval(clock);
+    const list = []; let ask = !working && !failed && !trouble;
+    const askOnce = () => { const a = ask ? asking(true) : []; ask = false; return a; };
+    if (trouble) list.push(newsBox('', trouble.text, button('plain-button', 'Try again', () => trouble.retry())));
+    if (working) {
+      const time = el('span', 'time quiet'); time.setAttribute('aria-live', 'off');
+      const start = job.started_ms > Date.now() - 864e5 ? job.started_ms : began.get(at.part) || (began.set(at.part, Date.now()), Date.now());
+      const tick = () => { const s = Math.max(0, Math.round((Date.now() - start) / 1000)); time.textContent = `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`; };
+      tick(); clock = setInterval(tick, 1000);
+      const box = newsBox('working', job.message, none ? 'This can take a few minutes. You can look at other parts meanwhile.' : 'This can take a few minutes. The earlier chart stays below.', button('plain-button', 'Stop', stop));
+      box.querySelector('.lead').append(' ', time); list.push(box);
+    }
+    if (failed) list.push(newsBox('', job.message, none ? 'There is no chart for this part yet.' : 'The earlier chart is still below.', ...(kind && kind !== 'mcp' ? [button('plain-button', 'Try again', explain)] : []), button('link', kind ? 'Choose another AI' : 'Choose an AI', openAi)));
+    if (old) list.push(newsBox('', 'The code changed after this chart was made', 'Some of it may no longer be true.', ...askOnce()));
+    if (issues.length) {
+      const gaps = issues.some(i => i.kind === 'uncovered' || i.kind === 'fact'), ul = el('ul'); ul.append(...issues.map(i => el('li', '', i.text)));
+      list.push(newsBox('', gaps ? 'This explanation is incomplete' : 'This explanation has problems', ul, ...askOnce()));
+    }
+    if (none && ask) list.push(newsBox('invite', 'Not explained yet', `${kind ? aiName() : 'An AI'} reads the code of ${part()} and describes what it does, step by step, in plain words.`, ...asking(false)));
+    news.replaceChildren(...list);
+    if (held) (news.querySelector('button') || title).focus({ preventScroll: true });
+  }
+  function paintWords() {
+    const held = news.contains(document.activeElement) || by.contains(document.activeElement), chart = data?.saved?.chart, name = chart?.title || (at.part === 'whole' && partOf('whole')?.title) || nameOf(at.part);
+    title.textContent = name; document.title = `${name} - VeinBoard`;
+    gist.textContent = chart?.gist || ''; gist.hidden = !gist.textContent;
+    by.textContent = chart ? `Written by ${data.saved.by || 'an AI'}. An AI can be wrong, so check each step. ` : ''; by.hidden = !chart;
+    note.textContent = chart && data.note || ''; note.hidden = !note.textContent;
+    // Where nothing is wrong, asking again is still possible, and the button says who gets the code.
+    if (chart && data.state === 'fresh' && !data.saved.issues?.length && !['working', 'failed'].includes(data.job?.state) && (helper() || !['', 'mcp'].includes(state.settings.kind))) by.append(button('link', `Explain again with ${aiName()}`, explain));
+    root.classList.toggle('old', data?.state === 'old'); bar.hidden = !chart || !order.length;
+    trail.replaceChildren(...at.trail.flatMap((id, i) => [...(i ? [el('span', 'sep', '›')] : []), button('link', (i ? '' : '← ') + nameOf(id), () => visit({ part: id, trail: at.trail.slice(0, i) }, { push: true, from: at.trail[i + 1] || at.part }))]));
+    trail.hidden = !at.trail.length;
+    partsButton.textContent = `All ${state.parts.length} parts`; partsButton.hidden = state.parts.length < 2;
+    paintNews(held);
+  }
+  function paintState() {
+    $('project').textContent = state.project.name;
+    const chosen = !!state.settings.kind || !!helper(), ai = $('ai-button');
+    ai.textContent = chosen ? helper() || state.settings.label || 'Your AI' : 'Choose your AI'; ai.title = chosen ? 'Your AI. Click to choose another.' : '';
+    const list = [];
+    if (state.warning) list.push(el('p', '', state.warning));
+    if (state.problems?.length) {
+      const more = el('details'), ul = el('ul'); ul.append(...state.problems.map(p => el('li', '', `${p.file}: ${p.message}`)));
+      more.append(el('summary', '', `Some of the code could not be read, so the charts may leave things out (${plural(state.problems.length, 'problem')})`), ul); list.push(more);
+    }
+    notices.replaceChildren(...list);
+  }
+
+  // ---- All parts ----
+  function paintParts() {
+    const words = find.value.trim().toLowerCase(), hits = state.parts.filter(p => `${nameOf(p.id)} ${p.id}`.toLowerCase().includes(words)); // code names are found too, never shown
+    const entry = p => {
+      const li = el('li'), b = button('', null, () => { partsOpen(false); if (p.id !== at.part) visit({ part: p.id, trail: p.id === 'whole' ? [] : ['whole'] }, { push: true }); });
+      b.append(el('span', '', nameOf(p.id)), el('small', 'quiet', p.state === 'none' ? 'not explained yet' : `${p.checked} of ${p.total} checked` + (p.state === 'old' ? ', code changed' : '')));
+      if (p.id === at.part) b.setAttribute('aria-current', 'page');
+      li.append(b); return li;
+    };
+    const list = parts => { const ul = el('ul'); ul.append(...parts.map(entry)); return ul; };
+    const main = hits.filter(p => !p.is_test), tests = hits.filter(p => p.is_test);
+    find.hidden = state.parts.length <= 12; found.replaceChildren(list(main));
+    if (tests.length) { const more = el('details'); more.open = !!words || tests.some(p => p.id === at.part); more.append(el('summary', 'quiet', `Tests (${tests.length})`), list(tests)); found.append(more); }
+    if (!hits.length) found.replaceChildren(el('p', 'quiet', `No part matches “${find.value.trim()}”.`));
+  }
+  function partsOpen(open) {
+    const held = partsBox.contains(document.activeElement);
+    partsBox.hidden = !open; partsButton.setAttribute('aria-expanded', open);
+    if (open) { find.value = ''; paintParts(); (find.hidden ? found.querySelector('[aria-current]') || found.querySelector('button') : find)?.focus({ preventScroll: true }); }
+    else if (held) partsButton.focus({ preventScroll: true });
+  }
+  document.addEventListener('pointerdown', e => { if (!partsBox.hidden && !partsBox.contains(e.target) && !partsButton.contains(e.target)) partsOpen(false); });
+
+  // ---- Selecting ----
+  function tell(name, what) { ours = true; try { bb.emit(name, what); } finally { ours = false; } }
+  const tellPicked = () => tell('selection', { part: data?.part || at.part, steps: order.filter(id => picked.has(id)).map(id => steps.get(id)) });
+  function pick(ids) {
+    const next = new Set(ids), same = next.size === picked.size && [...next].every(id => picked.has(id));
+    picked = next; paintPicked(); if (!same) tellPicked();
+  }
+  const between = (a, b) => { const i = Math.max(0, order.indexOf(a)), j = order.indexOf(b); return order.slice(Math.min(i, j), Math.max(i, j) + 1); };
+  // Adds everything from the anchor to `id`. `adding` keeps what was selected before the anchor.
+  function reach(id, adding) { cursor = id; pick([...(adding ? base : []), ...between(anchor, id)]); }
+  function only(id) { cursor = anchor = id; base = new Set(); pick([id]); }
+  function toggle(id) { const next = new Set(picked); if (!next.delete(id)) next.add(id); cursor = anchor = id; base = next; pick(next); }
+  function clicked(e, id) {
+    const adding = several || e.ctrlKey || e.metaKey;
+    boxes.get(id).focus({ preventScroll: true });
+    if (e.shiftKey) reach(id, adding); else if (adding) toggle(id); else only(id);
+  }
+  function setSeveral(on) { several = on; severalButton.setAttribute('aria-pressed', on); base = new Set(picked); paintPicked(); }
+
+  document.addEventListener('keydown', e => {
+    const t = e.target, box = t.closest?.('.box');
+    if (e.defaultPrevented || e.altKey || !board.getClientRects().length) return;
+    if (e.key === 'Escape' && !partsBox.hidden) { e.preventDefault(); return partsOpen(false); }
+    if (partsBox.contains(t)) {
+      const list = [...partsBox.querySelectorAll('input, button, summary')].filter(b => b.getClientRects().length), to = list[list.indexOf(t) + ({ ArrowDown: 1, ArrowUp: -1 }[e.key] || NaN)];
+      if (to) { e.preventDefault(); to.focus(); }
+      return;
+    }
+    if (!order.length || t.closest?.('input, textarea, select, [contenteditable]')) return;
+    if (e.key === 'Escape') return picked.size ? pick([]) : undefined;
+    // Arrows belong to the chart when it has the focus, or when nothing has and a step is selected.
+    if (!box && !((t === document.body || t === title) && picked.size)) return;
+    if (e.key === 'Enter') { if (box && !e.repeat && canOpen(steps.get(box.dataset.step))) { e.preventDefault(); lookInside(box.dataset.step); } return; }
+    const here = order.indexOf(box ? box.dataset.step : cursor), to = { ArrowDown: here + 1, ArrowRight: here + 1, ArrowUp: here - 1, ArrowLeft: here - 1, Home: 0, End: order.length - 1 }[e.key];
+    if (to === undefined || (e.metaKey && !e.shiftKey) || !order[to]) return;
+    e.preventDefault();
+    const id = order[to], keep = several || e.ctrlKey || e.metaKey;
+    if (e.shiftKey) { if (!picked.size) { anchor = order[here] || id; base = new Set(); } reach(id, keep); } else if (keep) { cursor = id; paintPicked(); } else only(id);
+    boxes.get(id).focus({ preventScroll: true }); boxes.get(id).scrollIntoView({ block: 'nearest' });
+  });
+
+  // ---- Loading ----
+  // Takes a chart reply for the part on screen. Marks change in place; only a different chart is drawn again.
+  function take(reply, { mine, step } = {}) {
+    // While an AI works, the server doesn't look whether the code changed and calls every chart fresh. The list of parts knows.
+    if (reply.saved && reply.job?.state === 'working' && partOf(at.part)?.state === 'old') reply = { ...reply, state: 'old' };
+    const text = JSON.stringify(reply), was = data?.part === reply.part ? data.job?.state : '', had = !!data?.saved, isNew = data?.part !== reply.part;
+    root.removeAttribute('aria-busy');
+    if (text === seen && !trouble && !isNew) return schedule();
+    seen = text; data = reply; trouble = null;
+    const chart = reply.saved?.chart, stepsKey = JSON.stringify(chart?.steps || null), look = at.part + stepsKey + (chart?.steps || []).map(s => +canOpen(s)).join('');
+    const changed = isNew || !drawn.startsWith(at.part + stepsKey), focused = root.contains(document.activeElement) && document.activeElement.dataset.step;
+    if (look !== drawn) { draw(); drawn = look; if (!changed && focused) boxes.get(focused)?.focus({ preventScroll: true }); }
+    if (changed) { // start at the step asked for, or the first one nobody checked
+      const marks = verdicts(), first = boxes.has(step) ? step : order.find(id => !['right', 'wrong'].includes(marks.get(id))) || order[0];
+      picked = new Set(first ? [first] : []); anchor = cursor = first || ''; base = new Set();
+    }
+    if (reply.job?.state !== 'working') began.delete(at.part);
+    paintWords(); paintMarks(); paintPicked();
+    const mine_ = partOf(at.part);
+    if (mine_) { mine_.state = reply.state; mine_.total = order.length; mine_.checked = checkedIn(verdicts()); if (chart?.title) mine_.title = chart.title; if (!partsBox.hidden && !partsBox.contains(document.activeElement)) paintParts(); }
+    if (mine) tell('chart', reply);
+    if (changed) tellPicked();
+    if (was === 'working' && reply.job?.state !== 'working') { if (chart && reply.job?.state !== 'failed') said.textContent = `The chart is ready: ${chart.title}, ${plural(order.length, 'step')}.`; loadState(); }
+    schedule();
+  }
+  function schedule() {
+    clearTimeout(timer);
+    if (document.hidden || trouble) return;
+    if (data?.job?.state === 'working') timer = setTimeout(load, 1000);
+    else if (data && !data.saved && state.settings.kind === 'mcp') timer = setTimeout(load, 5000); // the AI app hands it in by itself
+  }
+  // The newest question wins: an answer that was overtaken by a later one is dropped.
+  async function load(opts = {}) {
+    clearTimeout(timer);
+    const mine = ++loads, part = at.part;
+    try {
+      const reply = await bb.get('/api/chart?part=' + encodeURIComponent(part));
+      if (mine === loads) take(reply, { mine: true, ...opts });
+    } catch (e) { if (mine === loads) fail(e.message, refresh); }
+    return mine === loads;
+  }
+  function fail(text, retry) {
+    clearTimeout(timer); trouble = { text, retry }; newsKey = ''; root.removeAttribute('aria-busy');
+    if (data && data.part !== at.part) { data = null; seen = drawn = ''; draw(); picked = new Set(); tellPicked(); }
+    paintWords();
+  }
+  async function loadState() {
+    try { state = await bb.get('/api/state'); } catch (e) { return fail(e.message, refresh); }
+    paintState(); if (data) paintWords(); if (!partsBox.hidden && !partsBox.contains(document.activeElement)) paintParts();
+  }
+  async function refresh() { checkedAt = Date.now(); await loadState(); await load(); }
+  async function send(path, retry) {
+    const part = at.part; if (sending === path + part) return; // a second click while the first is on its way
+    sending = path + part; ++loads; clearTimeout(timer);
+    try {
+      const job = await bb.post(path, { part });
+      if (part !== at.part) return;
+      take({ ...data, job }, { mine: true }); if (job.state === 'done') load();
+    } catch (e) { if (part === at.part) fail(e.message, retry); } finally { sending = ''; }
+  }
+  function explain() { if (!state.settings.kind && !helper()) return openAi(); began.set(at.part, Date.now()); return send('/api/explain', refresh); }
+  function stop() { return send('/api/stop', refresh); }
+
+  // ---- Moving around ----
+  // Each place is one entry in the browser's history. The address, with its token, never changes.
+  async function visit(to, { push, y, step, from } = {}) {
+    if (push) { history.replaceState({ ...history.state, ...at, y: scrollY, step: cursor }, ''); history.pushState({ part: to.part, trail: to.trail }, ''); }
+    at = { part: to.part, trail: to.trail || [] }; partsOpen(false); setSeveral(false); said.textContent = '';
+    root.setAttribute('aria-busy', 'true');
+    if (!await load({ step })) return;
+    const back = step || (from && order.find(id => steps.get(id).opens === from)); // coming back out lands on the step that was looked into
+    if (back && boxes.has(back)) { only(back); boxes.get(back).focus({ preventScroll: true }); if (y === undefined) boxes.get(back).scrollIntoView({ block: 'center' }); } else title.focus({ preventScroll: true });
+    if (y !== undefined || !back) scrollTo(0, y || 0);
+  }
+  const lookInside = id => { if (data?.part !== at.part) return; cursor = id; visit({ part: steps.get(id).opens, trail: [...at.trail, at.part] }, { push: true }); };
+  addEventListener('popstate', e => { if (e.state?.part && e.state.part !== at.part) visit(e.state, { y: e.state.y || 0, step: e.state.step }); });
+
+  // ---- Listening ----
+  bb.on('chart', reply => { if (ours || reply?.part !== at.part) return; ++loads; take(reply); });
+  bb.on('selection', now => { if (ours || now?.part !== at.part) return; picked = new Set(now.steps.map(s => s.id).filter(id => boxes.has(id))); base = new Set(picked); paintPicked(); });
+  bb.on('agent', () => { paintState(); if (data) paintWords(); });
+  bb.on('refresh', () => refresh());
+  $('ai-button').onclick = openAi;
+  document.addEventListener('visibilitychange', () => { if (document.hidden) clearTimeout(timer); else refresh(); });
+  addEventListener('focus', () => { if (Date.now() - checkedAt > 3000) refresh(); });
+  new MutationObserver(() => { if (!board.hidden) refresh(); }).observe(board, { attributes: true, attributeFilter: ['hidden'] }); // back from the AI screen
+
+  function drips() {
+    const w = innerWidth, g = $('drips'); g.setAttribute('viewBox', `0 0 ${w} 30`); let d = `M0 0H${w}V3`, x = w, k = 7; const rnd = () => (k = k * 16807 % 2147483647) / 2147483647;
+    while (x > 0) { const gap = 60 + rnd() * 170, r = 2.5 + rnd() * 2, len = 6 + rnd() ** 2 * 18; d += `H${x - gap}q-2 0 -2 3V${len}a${r} ${r} 0 0 1 -${2 * r} 0V6q0 -3 -2 -3`; x -= gap + 2 * r + 4; }
+    g.firstElementChild.setAttribute('d', d + 'H0Z');
+  }
+  drips(); addEventListener('resize', drips);
+
+  (async () => {
+    history.scrollRestoration = 'manual'; checkedAt = Date.now();
+    await loadState();
+    const kept = history.state; // a reload stays where it was
+    if (kept?.part && (kept.part === 'whole' || partOf(kept.part))) at = { part: kept.part, trail: kept.trail || [] };
+    history.replaceState({ ...kept, ...at }, '');
+    await load({ step: kept?.step });
+  })();
+})();
+"####),
+        "index.html" => .Some(r####"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VeinBoard</title>
+<link rel="stylesheet" href="base.css"><link rel="stylesheet" href="board.css"><link rel="stylesheet" href="panel.css">
+</head>
+<body>
+<header id="top"><svg viewBox="0 0 26 38" aria-hidden="true"><path fill="currentColor" d="M13 0 24 18a13 13 0 1 1-22 0Z"/></svg><h1>VeinBoard</h1><span id="project"></span><button id="ai-button" type="button">Choose your AI</button></header>
+<svg id="drips" preserveAspectRatio="none" aria-hidden="true"><path fill="#dc1f3a"/></svg>
+<div id="notices" role="status"></div>
+<main id="board-screen">
+  <section id="chart" aria-label="Flowchart"></section>
+  <aside id="panel" aria-label="What happens here"></aside>
+</main>
+<main id="screen" hidden></main>
+<script src="api.js"></script><script src="voice.js"></script><script src="feedback.js"></script><script src="agent.js"></script><script src="connect.js"></script><script src="board.js"></script>
+</body>
+</html>
+"####),
+        "base.css" => .Some(r####"/* Shared look. Take colours and type from here, never from a literal. @@ANTON@@ is filled in when bundled. */
+@font-face { font-family: Anton; src: url(data:font/woff2;base64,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) format("woff2"); }
+:root { --blood: #dc1f3a; --stop: #ff6478; --ground: #0a0a0a; --slab: #131011; --hair: #453638; --bone: #f1e9e4; --ash: #a89a97; --picked: #2a0a10; --poster: Anton, Impact, sans-serif; }
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; background: var(--ground); color: var(--bone); font: 15px/1.45 "Segoe UI", system-ui, sans-serif; }
+button, input, textarea, select { font: inherit; color: inherit; }
+button { border: 0; background: none; padding: 0; text-align: left; cursor: pointer; }
+:focus-visible { outline: 2px solid var(--bone); outline-offset: 2px; }
+.poster { font-family: var(--poster); font-weight: 400; letter-spacing: .02em; line-height: 1.15; margin: 0; }
+.quiet { color: var(--ash); }
+.plain-button { display: inline-block; padding: 8px 14px; border: 1px solid var(--ash); border-radius: 4px; font-weight: 600; text-align: center; }
+.plain-button:hover { border-color: var(--bone); }
+.plain-button[aria-pressed=true] { background: var(--bone); color: var(--ground); }
+.main-button { display: inline-block; padding: 8px 16px; border-radius: 4px; background: var(--blood); color: #fff; font-weight: 600; text-align: center; }
+.field { display: block; width: 100%; background: var(--slab); border: 1px solid var(--hair); border-radius: 4px; padding: 8px 10px; }
+"####),
+        "board.css" => .Some(r####"/* The header, the page frame and the flowchart. The side panel and the AI screen are in panel.css. */
+#top { background: var(--blood); color: var(--ground); height: 46px; padding: 0 24px; display: flex; align-items: center; gap: 10px; }
+#top h1 { font: 400 26px/1.2 var(--poster); letter-spacing: .04em; text-transform: uppercase; margin: 0; }
+#top svg { flex: none; width: 18px; height: 26px; }
+#project { margin-left: auto; font-weight: 600; font-size: 14px; }
+#project, #ai-button { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#ai-button { flex: none; max-width: 40vw; margin-left: 6px; padding: 4px 12px; border-radius: 4px; background: var(--ground); color: var(--bone); font-size: 14px; font-weight: 600; }
+#top :focus-visible { outline-color: var(--ground); }
+#drips { display: block; width: 100%; height: 30px; }
+#board-screen { display: grid; grid-template-columns: minmax(640px, 1fr) minmax(290px, 340px); gap: 40px; padding: 4px 24px 48px; max-width: 1240px; margin: 0 auto; align-items: start; }
+#chart, #panel { min-width: 0; }
+.board-notices { max-width: 1240px; margin: 0 auto; padding: 0 24px; font-size: 14px; }
+.board-notices > * { margin: 0 0 12px; max-width: 72ch; overflow-wrap: anywhere; }
+.board-notices summary { cursor: pointer; }
+.board-notices ul { margin: 6px 0 0; padding-left: 18px; color: var(--ash); }
+
+#chart { overflow-wrap: anywhere; }
+#chart .unseen { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+#chart .link { padding: 0; color: var(--ash); font-size: 13px; text-decoration: underline; text-underline-offset: 3px; }
+#chart .link:hover { color: var(--bone); }
+#chart[aria-busy] { cursor: progress; }
+
+/* Where you are, and all parts */
+#chart .top { position: relative; display: flex; align-items: baseline; gap: 4px 20px; min-height: 24px; }
+#chart .trail { display: flex; flex-wrap: wrap; gap: 0 7px; font-size: 13px; color: var(--ash); }
+#chart .top > .link { flex: none; }
+#chart .parts { position: absolute; z-index: 5; top: 26px; left: 0; width: min(420px, 100%); max-height: min(480px, 70vh); overflow: auto; padding: 8px; background: var(--slab); border: 1px solid var(--ash); border-radius: 4px; }
+#chart .parts .field { background: var(--ground); margin-bottom: 8px; }
+#chart .parts ul { list-style: none; margin: 0; padding: 0; }
+#chart .parts li button { display: block; width: 100%; padding: 6px 10px 7px; border-radius: 4px; }
+#chart .parts li button:hover, #chart .parts li button[aria-current] { background: var(--picked); }
+#chart .parts li span, #chart .parts li small { display: block; }
+#chart .parts li small { font-size: 13px; }
+#chart .parts summary { padding: 10px 10px 6px; font-size: 13px; cursor: pointer; }
+#chart .parts p { margin: 6px 10px; }
+#chart .parts :focus-visible { outline-offset: -2px; }
+
+/* Title, and what there is to say about the chart */
+#chart h2 { font-size: 34px; letter-spacing: .015em; color: var(--blood); outline: 0; }
+#chart .gist { margin: 6px 0 0; max-width: 58ch; color: var(--ash); font-size: 16px; }
+#chart .by { margin: 6px 0 0; font-size: 13px; }
+#chart .news-box { margin: 16px 0 0; max-width: 560px; padding: 12px 16px 14px; border: 1px solid var(--ash); border-radius: 4px; }
+#chart .news-box p { margin: 0 0 4px; }
+#chart .news-box ul { margin: 4px 0 8px; padding-left: 18px; }
+#chart .lead { font-size: 16px; font-weight: 600; }
+#chart .time { margin-left: 6px; font-weight: 400; font-variant-numeric: tabular-nums; }
+#chart .acts { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 18px; margin-top: 12px; }
+#chart .invite { border: 0; padding: 0; }
+#chart .bar { position: sticky; top: 0; z-index: 3; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; margin: 10px -4px 0; padding: 8px 4px; background: var(--ground); font-size: 13px; }
+#chart .progress { display: flex; align-items: center; gap: 8px; min-width: 104px; }
+#chart .progress svg { width: 14px; height: 21px; }
+#chart .progress .full { fill: var(--blood); }
+#chart .progress .rim { fill: none; stroke: var(--blood); stroke-width: 2; }
+#chart .bar .plain-button { padding: 3px 10px; font-weight: 400; border-color: var(--hair); }
+#chart .bar .plain-button:hover { border-color: var(--ash); }
+
+/* The flowchart. `--in` is how far a repeat's steps move right, `--w` how wide a box is. */
+#chart .flow-box { --in: 30px; --w: min(340px, 100% - 200px); padding: 6px 0 24px; }
+#chart .flow { list-style: none; margin: 0; padding: 0; }
+#chart .into { position: relative; min-height: 24px; }
+#chart .outer > .item:first-child > .into:empty { display: none; }
+#chart .into::before { content: ""; position: absolute; left: 28px; top: 0; bottom: 2px; border-left: 1px solid var(--ash); }
+#chart .into::after { content: ""; position: absolute; left: 25px; bottom: 1px; border: 3.5px solid transparent; border-top: 6px solid var(--ash); border-bottom: 0; }
+#chart .lab { display: block; margin-left: 40px; padding: 2px 0 4px; max-width: 40ch; font-size: 13px; line-height: 18px; color: var(--ash); }
+#chart .opens + .item > .into > .lab { max-width: calc(var(--w) - 156px); }
+#chart .opens > .loop > .flow > .item:first-child > .into > .lab { max-width: calc(var(--w) - 156px - var(--in)); }
+#chart .row { position: relative; display: flex; align-items: stretch; }
+#chart .box { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) minmax(20px, auto); column-gap: 8px; align-content: center; flex: 0 0 var(--w); min-width: 0; padding: 10px 13px 11px 16px; border: 1px solid var(--hair); border-radius: 4px; background: var(--slab); scroll-margin: 64px 0; }
+#chart .box:hover { border-color: var(--ash); }
+#chart .box b { font-size: 16px; font-weight: 600; }
+#chart .box small { grid-column: 1; font-size: 13px; color: var(--ash); }
+#chart .box .again { color: var(--bone); font-weight: 600; }
+#chart .box[aria-pressed=true] { background: var(--picked); border-color: var(--bone); }
+#chart .box.round { border-radius: 24px; }
+#chart .signs { display: flex; justify-content: flex-end; align-self: start; align-items: center; gap: 7px; font-size: 16px; }
+#chart .said svg { display: block; width: 15px; height: 14px; fill: none; stroke: var(--bone); stroke-width: 1.3; stroke-linejoin: round; }
+#chart.old .box b { color: var(--ash); }
+#chart.old .box[aria-pressed=true] b { color: var(--bone); }
+#chart .side { flex: 1 1 0; min-width: 0; list-style: none; margin: 0; padding: 0; font-size: 14px; display: flex; flex-direction: column; justify-content: center; }
+#chart .side li { position: relative; padding: 2px 0 2px 44px; color: var(--ash); max-width: 320px; }
+#chart .side li::before { content: ""; position: absolute; left: 1px; top: 12px; width: 30px; border-top: 1px solid currentColor; }
+#chart .side li::after { content: ""; position: absolute; left: 31px; top: 9px; border: 3.5px solid transparent; border-left: 6px solid currentColor; border-right: 0; }
+#chart .side li.in::after { left: 1px; border-left: 0; border-right: 6px solid currentColor; }
+#chart .side li.stop { color: var(--stop); }
+#chart .side li.crash::before { border-top-style: dashed; }
+#chart .look { position: absolute; left: calc(var(--w) - 110px); bottom: -22px; padding: 2px 6px; z-index: 1; }
+/* A repeat: its steps hang to the right of a line that runs back up to it */
+/* Where the work can finish early, the ending stands aside and the line runs on past it. */
+#chart .early { position: relative; --w: min(284px, 100% - 200px); padding-left: 56px; }
+#chart .early::before { content: ""; position: absolute; left: 28px; top: 0; bottom: 0; border-left: 1px solid var(--ash); }
+#chart .early > .into { margin-left: -56px; }
+#chart .early > .into::before, #chart .early > .into::after { display: none; }
+#chart .early > .row { position: relative; }
+#chart .early > .row::before { content: ""; position: absolute; left: -28px; top: 30px; width: 22px; border-top: 1px solid var(--ash); }
+#chart .early > .row::after { content: ""; position: absolute; left: -7px; top: 27px; border: 3.5px solid transparent; border-left: 6px solid var(--ash); border-right: 0; }
+#chart .loop { position: relative; padding: 0 0 18px var(--in); }
+#chart .loop::before { content: ""; position: absolute; left: 0; top: 6px; bottom: 0; width: calc(var(--in) + 29px); border: 1px solid var(--ash); border-width: 0 0 1px 1px; border-radius: 0 0 0 8px; }
+#chart .loop::after { content: ""; position: absolute; left: -3px; top: 1px; border: 3.5px solid transparent; border-bottom: 6px solid var(--ash); border-top: 0; }
+#chart .loop > .flow::after { content: ""; position: absolute; left: calc(var(--in) + 28px); bottom: 0; height: 18px; border-left: 1px solid var(--ash); }
+#chart .loop .loop .loop .loop, #chart .loop .loop .loop .repeats > .row { --in: 12px; }
+
+@media (max-width: 1040px) { #board-screen { grid-template-columns: minmax(0, 1fr); } }
+@media (max-width: 700px) {
+  #top { padding: 0 14px; }
+  #board-screen { padding: 4px 14px 32px; }
+  .board-notices { padding: 0 14px; }
+  #chart h2 { font-size: 28px; }
+  /* Side notes branch off the line under their box, so the chart stays one unbroken path */
+  #chart .flow-box { --in: 20px; --w: 100%; }
+  #chart .early { --w: 100%; }
+  #chart .row { display: block; }
+  #chart .box { width: 100%; }
+  #chart .side { position: relative; padding-left: 28px; }
+  #chart .side li { max-width: none; padding: 5px 0 3px 40px; background: linear-gradient(var(--ash) 0 0) 0 0 / 1px 100% no-repeat; }
+  #chart .side li::before { top: 15px; width: 26px; }
+  #chart .side li::after { left: 27px; top: 12px; }
+  #chart .outer > .item:last-child:not(.repeats) > .row > .side > li:last-child { background-size: 1px 16px; }
+  #chart .repeats > .row > .side { padding-left: calc(var(--in) + 28px); }
+  #chart .repeats > .row > .side::before { content: ""; position: absolute; left: 0; top: 6px; bottom: 0; border-left: 1px solid var(--ash); }
+  #chart .repeats > .row > .side::after { content: ""; position: absolute; left: -3px; top: 1px; border: 3.5px solid transparent; border-bottom: 6px solid var(--ash); border-top: 0; }
+  #chart .repeats.noted > .loop::before { top: 0; }
+  #chart .repeats.noted > .loop::after { display: none; }
+  #chart .look { left: auto; right: 4px; }
+  #chart .lab { max-width: calc(100% - 40px); }
+  #chart .opens + .item > .into > .lab, #chart .opens > .loop > .flow > .item:first-child > .into > .lab { max-width: calc(100% - 130px); }
+}
+@media (forced-colors: active) { #chart .box[aria-pressed=true] { outline: 3px solid Highlight; } }
+"####),
+        "panel.css" => .Some(r####"/* The side panel, the microphone and the "Choose your AI" screen. Colours come from base.css. */
+
+/* The page's layout, at no specificity, so anything board.css says about it wins. */
+:where(#board-screen) { display: grid; grid-template-columns: minmax(640px, 1fr) minmax(290px, 340px); gap: 40px; padding: 4px 24px 48px; max-width: 1240px; margin: 0 auto; align-items: start; }
+
+#panel { position: sticky; top: 10px; max-height: calc(100vh - 20px); overflow-y: auto; padding: 4px; margin: -4px; min-width: 0; }
+#panel h2 { color: var(--ash); font-size: 14px; letter-spacing: .04em; margin-bottom: 8px; }
+#panel p { margin: 0; }
+#panel ul { margin: 8px 0 0; padding-left: 18px; }
+#panel li { margin-bottom: 6px; overflow-wrap: anywhere; }
+#panel .title { font-size: 19px; font-weight: 600; line-height: 1.3; overflow-wrap: anywhere; }
+#panel .say { scroll-margin-top: 64px; }
+#panel .say:focus { outline: none; }
+#panel .small, #panel .told, #screen .small { font-size: 13px; }
+#panel p:empty { display: none; }
+#panel .told { margin-top: 8px; }
+#panel .told.bad, #screen .bad { border-left: 2px solid var(--bone); padding-left: 10px; }
+
+.link { font-size: 13px; color: var(--ash); text-decoration: underline; text-underline-offset: 3px; padding: 4px 0; }
+.link:hover { color: var(--bone); }
+
+.verdict { display: flex; gap: 10px; margin: 16px 0 6px; }
+.verdict button { flex: 1; text-align: center; padding: 9px; border: 1px solid var(--ash); border-radius: 4px; font-weight: 600; }
+.verdict button:hover { border-color: var(--bone); }
+.verdict button[aria-pressed=true] { background: var(--bone); border-color: var(--bone); color: var(--ground); }
+.verdict .wrong[aria-pressed=true] { background: var(--blood); border-color: var(--blood); color: #fff; }
+.verdict button[aria-pressed=mixed] { border-color: var(--bone); border-style: dashed; }
+
+.write { margin-top: 14px; }
+.write > label { font-size: 13px; }
+.write .line { display: flex; gap: 8px; margin-top: 4px; }
+.write .main-button { margin-top: 12px; }
+.write .main-button[aria-disabled=true] { opacity: .6; cursor: default; }
+
+/* The words that may still change are underlined by a copy of the text, laid exactly over the box. */
+.voice-field { position: relative; flex: 1; min-width: 0; }
+.voice-field textarea { min-height: 78px; resize: none; overflow: hidden; }
+.voice-shade { position: absolute; inset: 0; padding: 8px 10px; border: 1px solid transparent; white-space: pre-wrap; overflow-wrap: break-word; overflow: hidden; color: transparent; pointer-events: none; }
+.voice-shade mark { background: none; color: transparent; text-decoration: underline dotted var(--bone) 2px; text-underline-offset: 4px; }
+.voice-field.on textarea { border-color: var(--bone); }
+.voice-button { flex: 0 0 64px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; border: 1px solid var(--ash); border-radius: 4px; font-size: 13px; font-weight: 600; }
+.voice-button:hover { border-color: var(--bone); }
+.voice-button svg { width: 18px; height: 24px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; }
+.voice-button.on { background: var(--bone); border-color: var(--bone); color: var(--ground); }
+.voice-button.on svg path { fill: currentColor; }
+#panel .voice-status { font-size: 13px; margin-top: 6px; }
+.voice-field.on ~ .voice-button.on { animation: listening 1.6s ease-in-out infinite; }
+@keyframes listening { 50% { box-shadow: 0 0 0 4px var(--hair); } }
+@media (prefers-reduced-motion: reduce) { .voice-field.on ~ .voice-button.on { animation: none; } }
+.voice-ask { margin-top: 8px; padding: 10px 12px 12px; border: 1px solid var(--ash); border-radius: 4px; background: var(--slab); font-size: 14px; }
+.voice-ask .row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+#panel .voice-ask button { margin: 0; padding: 6px 12px; }
+.voice-language { display: flex; flex-wrap: wrap; gap: 0 14px; align-items: baseline; font-size: 13px; margin-top: 4px; }
+.voice-language select { max-width: 200px; background: var(--ground); border: 0; border-bottom: 1px solid var(--hair); padding: 2px 0; color: var(--bone); }
+.voice-language button { color: var(--ash); text-decoration: underline; text-underline-offset: 3px; }
+
+.saved { margin-top: 26px; }
+#panel .saved ul { list-style: none; padding: 0; margin: 0 0 14px; }
+#panel .saved li { padding: 8px 0 4px; margin: 0; border-top: 1px solid var(--hair); }
+.saved .words { white-space: pre-wrap; }
+.saved .gone { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+#panel label textarea { margin-top: 6px; }
+
+/* ---- The coding agent ---- */
+.saved li.done .words { color: var(--ash); }
+.saved .answer { border-left: 2px solid var(--blood); padding-left: 10px; margin-top: 8px !important; font-size: 14px; white-space: pre-wrap; }
+.saved .answer.mine { border-color: var(--hair); }
+.saved li > .link { margin-right: 14px; }
+.reply { margin-top: 8px; }
+.reply .field { width: 100%; margin-top: 4px; }
+#panel .acts { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-top: 10px; }
+#panel .acts:empty { display: none; }
+.agent { margin-top: 22px; padding-top: 14px; border-top: 1px solid var(--hair); }
+.agent .lead { font-weight: 600; font-size: 16px; }
+.agent .told { white-space: pre-wrap; overflow-wrap: anywhere; }
+#screen .told { white-space: pre-wrap; }
+
+.jump { position: fixed; z-index: 5; left: 0; right: 0; bottom: 0; display: flex; gap: 14px; align-items: baseline; justify-content: space-between; padding: 12px 16px; background: var(--slab); border-top: 1px solid var(--ash); }
+.jump b { font-weight: 600; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.jump span { flex: none; font-size: 13px; color: var(--ash); text-decoration: underline; text-underline-offset: 3px; }
+
+/* ---- Choose your AI ---- */
+#screen { max-width: 760px; margin: 0 auto; padding: 4px 24px 64px; }
+#screen h2 { font-size: 34px; color: var(--blood); margin-top: 4px; }
+#screen h2:focus { outline: none; }
+#screen h3 { font-size: 14px; letter-spacing: .04em; color: var(--ash); margin: 30px 0 0; }
+#screen p { margin: 6px 0 0; }
+#screen .intro { color: var(--ash); font-size: 16px; }
+#screen ul { list-style: none; margin: 10px 0 0; padding: 0; display: grid; gap: 10px; }
+#screen li { border: 1px solid var(--hair); border-radius: 4px; background: var(--slab); }
+#screen li:hover { border-color: var(--ash); }
+#screen li.open { border-color: var(--bone); }
+.choice { width: 100%; display: grid; grid-template-columns: 1fr auto; gap: 0 16px; padding: 10px 16px 11px; }
+.choice b { font-size: 16px; font-weight: 600; }
+.choice small { grid-column: 1 / -1; font-size: 13px; color: var(--ash); }
+.choice .tag { font-size: 13px; color: var(--ash); padding-top: 2px; }
+.choice .tag.now { color: var(--bone); font-weight: 600; }
+.setup { padding: 2px 16px 16px; }
+.setup label, .setup legend { display: block; font-weight: 600; font-size: 14px; margin-top: 14px; padding: 0; }
+.setup .field { margin-top: 4px; font-weight: 400; }
+.setup .field[aria-invalid=true] { border-color: var(--bone); }
+.setup fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
+.setup .pick { display: flex; gap: 8px; align-items: baseline; font-weight: 400; font-size: 15px; margin-top: 8px; }
+.setup .pick input { accent-color: var(--bone); }
+.setup .next { border-left: 2px solid var(--ash); padding-left: 10px; margin-top: 8px; }
+.setup .row { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 16px; }
+.setup [aria-disabled=true] { opacity: .6; cursor: default; }
+.setup > div + div { margin-top: 16px; }
+.setup .result:not(:empty) { margin-top: 14px; }
+.setup .result p { overflow-wrap: anywhere; }
+.setup details { margin-top: 14px; }
+.setup summary { width: fit-content; font-size: 14px; color: var(--ash); cursor: pointer; }
+.setup summary:hover, .setup a:hover { color: var(--bone); }
+.setup a { color: inherit; text-underline-offset: 3px; }
+.choice small:empty { display: none; }
+.setup code, .setup pre, .choice code { font: 13px/1.5 ui-monospace, Consolas, monospace; overflow-wrap: anywhere; }
+.setup pre { margin: 6px 0 0; padding: 10px 12px; border: 1px solid var(--hair); border-radius: 4px; background: var(--ground); white-space: pre-wrap; }
+.setup .args { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; font-size: 13px; color: var(--ash); align-items: baseline; }
+.setup .args code { border: 1px solid var(--hair); border-radius: 3px; padding: 0 6px; color: var(--bone); white-space: pre-wrap; }
+
+@media (max-width: 1040px) { :where(#board-screen) { grid-template-columns: minmax(0, 1fr); } #panel { position: static; max-height: none; overflow: visible; } }
+@media (max-width: 700px) { :where(#board-screen) { padding: 4px 14px 32px; } #screen { padding: 4px 14px 48px; } #screen h2 { font-size: 28px; } }
+"####),
+        "api.js" => .Some(r####"// Shared by every script on the page. See "The page" in the design document.
+const bb = (() => {
+  const token = location.hash.slice(1), mock = new URLSearchParams(location.search).has('mock'), heard = {};
+  async function call(method, path, body) {
+    if (mock) return bbMock(method, path, body);
+    let reply;
+    try {
+      reply = await fetch(path, { method, headers: { 'X-VeinBoard-Token': token, ...(body ? { 'Content-Type': 'application/json' } : {}) }, body: body && JSON.stringify(body) });
+    } catch { throw new Error('VeinBoard has stopped. Start it again, then reload this page.'); }
+    const data = await reply.json().catch(() => ({}));
+    if (!reply.ok) throw new Error(data.error || 'That didn’t work. Try again.');
+    return data;
+  }
+  return {
+    // Tells the server that this page is closing. Nobody is left to hear the answer.
+    leave() { if (!mock) fetch('/api/left', { method: 'POST', headers: { 'X-VeinBoard-Token': token }, keepalive: true }).catch(() => {}); },
+    get: path => call('GET', path), post: (path, body = {}) => call('POST', path, body),
+    on: (name, fn) => (heard[name] ??= []).push(fn), emit: (name, data) => (heard[name] || []).forEach(fn => fn(data)),
+    // Always inserts text as text, never as HTML.
+    el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; },
+  };
+})();
+"####),
+        "voice.js" => .Some(r####"// Speech to text for a text box. See "The page" in the design document.
+// The browser turns speech into text, on this computer when it can. It listens only after a press of
+// the button, and never sends sound to an online service before the person has agreed to it.
+bb.voice = (() => {
+  const TIP = 'On Windows, press Win+H to dictate into the box. On a Mac, use Dictation.';
+  const QUIET_MS = 15000, FINISH_MS = 3000, CHECK_MS = 4000;
+  const LANGUAGES = 'en-US en-GB en-IN en-AU es-ES es-MX pt-BR pt-PT fr-FR de-DE it-IT nl-NL sv-SE da-DK nb-NO fi-FI pl-PL cs-CZ ro-RO hu-HU el-GR uk-UA ru-RU tr-TR ar-SA he-IL hi-IN pa-IN bn-IN gu-IN mr-IN ta-IN te-IN ur-PK id-ID ms-MY fil-PH vi-VN th-TH ko-KR ja-JP zh-CN zh-TW'.split(' ');
+
+  // Remembered in this browser only, or until the page closes when the browser refuses to store it.
+  const kept = {};
+  const recall = name => { try { return localStorage.getItem('veinboard.' + name) ?? kept[name]; } catch { return kept[name]; } };
+  const remember = (name, value) => {
+    kept[name] = value;
+    try { value ? localStorage.setItem('veinboard.' + name, value) : localStorage.removeItem('veinboard.' + name); } catch { /* kept above */ }
+  };
+  const nameOf = tag => { try { return new Intl.DisplayNames([tag], { type: 'language', languageDisplay: 'standard' }).of(tag); } catch { return tag; } };
+  const words = text => text.trim().split(/\s+/).filter(Boolean);
+
+  // Gives `box` a microphone. Returns the pieces for the page to place: `field` (holds the box), `button`,
+  // `status` and `options`; `show(text)` to fill the box, and `stop()` to end at once and keep the words.
+  // An `input` event fires on the box whenever speech changes its text.
+  function attach(box) {
+    const Recognizer = window.SpeechRecognition || window.webkitSpeechRecognition;
+    const field = bb.el('div', 'voice-field'), shade = bb.el('div', 'voice-shade');
+    const button = bb.el('button', 'voice-button'), word = bb.el('span', '', 'Speak');
+    const status = bb.el('p', 'voice-status quiet'), ask = bb.el('div', 'voice-ask'), options = bb.el('div', 'voice-options');
+    status.setAttribute('role', 'status'); shade.setAttribute('aria-hidden', 'true');
+    ask.setAttribute('role', 'group'); ask.tabIndex = -1; ask.hidden = true;
+    button.type = 'button'; button.append(microphone(), word);
+    field.append(box, shade); options.append(ask);
+
+    let state = 'off';     // 'off', 'busy' (checking, asking, downloading, waiting for permission), 'on', 'ending'
+    let turn = 0;          // goes up whenever what came before no longer counts
+    let recognizer = null, settled = 0, heard = false, trouble = '', reason = '', local = false, localFailed = false, timer = 0;
+    let guess = null;      // where the words that may still change are: {from, to}
+    let taken = 0;         // how many of the current words the person has already edited, so they aren't added twice
+    let last = '', own = false, composing = false, waiting = null;
+    let lang = recall('speech-language') || navigator.language || 'en-US';
+
+    // ---- text ----
+    function paint() {
+      box.style.height = 'auto'; box.style.height = box.scrollHeight + 2 + 'px';
+      shade.replaceChildren();
+      if (guess) shade.append(box.value.slice(0, guess.from), bb.el('mark', '', box.value.slice(guess.from, guess.to)), box.value.slice(guess.to));
+      last = box.value;
+    }
+    function show(text) { guess = null; box.value = text; paint(); }
+    // Puts `text` where the current guess is, or at the cursor. Typed text and the cursor stay as they were.
+    function put(text, final) {
+      text = text.trim();
+      if (!guess && !text) return;
+      const begins = !guess;
+      guess ??= { from: box.selectionEnd, to: box.selectionEnd };
+      const before = box.value.slice(0, guess.from), after = box.value.slice(guess.to), joined = /^(zh|yue|ja|th|lo|km|my)\b/i.test(lang);
+      if (text && !joined) {
+        if (/\S$/.test(before) && !/[(\[“‘]$/.test(before) && !/^[.,!?;:)]/.test(text)) text = ' ' + text;
+        if (/^[^\s.,!?;:)]/.test(after)) text += ' ';
+      }
+      const end = guess.from + text.length, was = guess.to;
+      const move = at => at >= was ? at + end - was : Math.min(at, end), stop = move(box.selectionEnd), start = begins ? stop : move(box.selectionStart);
+      box.value = before + text + after; box.setSelectionRange(start, stop);
+      guess = final || !text ? null : { from: guess.from, to: end };
+      told();
+    }
+    function told() { paint(); own = true; box.dispatchEvent(new Event('input', { bubbles: true })); own = false; }
+    // Follows typing that happens while words are still coming in.
+    function edited(old, now) {
+      let a = 0, z = 0;
+      while (a < old.length && a < now.length && old[a] === now[a]) a++;
+      while (z < old.length - a && z < now.length - a && old[old.length - 1 - z] === now[now.length - 1 - z]) z++;
+      const grew = now.length - old.length;
+      if (old.length - z <= guess.from) guess = { from: guess.from + grew, to: guess.to + grew };
+      else if (a < guess.to) { taken += words(old.slice(guess.from, guess.to)).length; guess = null; }
+    }
+    box.addEventListener('input', () => { if (own) return; if (guess) edited(last, box.value); paint(); });
+    box.addEventListener('compositionstart', () => { composing = true; });
+    box.addEventListener('compositionend', () => { composing = false; const late = waiting; waiting = null; if (late) hear(late); });
+    addEventListener('resize', () => { if (box.offsetParent) paint(); });
+
+    function hear(results) {
+      if (composing) { waiting = results; return; }
+      const fresh = (text, final) => {
+        if (!taken) return text;
+        const all = words(text), cut = Math.min(taken, all.length);
+        if (final) taken -= cut;
+        return all.slice(cut).join(' ');
+      };
+      // Counts settled results itself: browsers disagree on `resultIndex`, and may split one phrase in two.
+      for (; settled < results.length && results[settled].isFinal; settled++) put(fresh(results[settled][0].transcript, true), true);
+      let rest = '';
+      for (let i = settled; i < results.length; i++) rest += results[i][0].transcript;
+      if (rest.trim()) put(fresh(rest, false), false); else { taken = 0; if (guess) put('', false); }
+    }
+
+    // ---- listening ----
+    function set(next, message) {
+      state = next; clearTimeout(timer);
+      const on = next === 'on' || next === 'ending';
+      button.classList.toggle('on', on); field.classList.toggle('on', on);
+      word.textContent = next === 'off' ? 'Speak' : next === 'on' ? 'Stop' : next === 'ending' ? 'Stopping' : 'Cancel';
+      button.setAttribute('aria-label', { off: 'Speak instead of typing', busy: 'Cancel speaking', on: 'Stop listening', ending: 'Stopping' }[next]);
+      if (message != null && status.textContent !== message) status.textContent = message;
+    }
+    const awaitQuiet = () => { clearTimeout(timer); timer = setTimeout(() => finish('Stopped, because it went quiet.'), QUIET_MS); };
+
+    async function onDevice() {
+      if (localFailed || !Recognizer.available || !('processLocally' in Recognizer.prototype)) return 'unavailable';
+      const check = extra => Promise.race([Recognizer.available({ langs: [lang], processLocally: true, ...extra }), new Promise(done => setTimeout(done, CHECK_MS, 'unavailable'))]);
+      try {
+        const best = await check({ quality: 'dictation' });
+        return best === 'unavailable' ? await check({}) : best;
+      } catch { return 'unavailable'; }
+    }
+    async function press() {
+      if (state === 'on') return finish();
+      if (state === 'ending') return;
+      if (state === 'busy') return cut('');
+      const mine = ++turn;
+      set('busy', 'Getting ready…');
+      const found = await onDevice();
+      if (mine !== turn) return;
+      if (found === 'available') listen(true);
+      else if (found !== 'unavailable') offerDownload();
+      else online();
+    }
+    function listen(here) {
+      const r = recognizer = new Recognizer();
+      local = here; settled = taken = 0; heard = false; trouble = reason = ''; waiting = null;
+      r.lang = lang; r.continuous = true; r.interimResults = true;
+      if ('processLocally' in r) r.processLocally = here;
+      const live = () => {
+        if (recognizer !== r || state === 'ending') return;
+        if (state === 'busy') set('on', `Listening${here ? ' on this computer' : ''}. Underlined words may still change.`);
+        awaitQuiet();
+      };
+      r.onstart = r.onspeechstart = live;
+      r.onresult = e => { if (recognizer !== r) return; live(); heard = true; hear(e.results); };
+      r.onerror = e => { if (recognizer === r) { trouble = e.error || 'unknown'; clearTimeout(timer); timer = setTimeout(ended, 1000); } };
+      r.onend = () => { if (recognizer === r) ended(); };
+      set('busy', 'Waiting for the microphone. Your browser may ask you to allow it.');
+      try { r.start(); } catch { trouble = 'unknown'; ended(); }
+    }
+    // Stops listening but waits a moment for the last words.
+    function finish(why = '') {
+      reason = why; set('ending', 'Finishing the last words…');
+      timer = setTimeout(ended, FINISH_MS);
+      try { recognizer.stop(); } catch { ended(); }
+    }
+    // Stops everything at once. Words that were still uncertain stay in the box, to be edited.
+    function cut(message) {
+      if (!Recognizer) return;
+      turn++;
+      const r = recognizer, active = state !== 'off', focused = ask.contains(document.activeElement); recognizer = null; waiting = null; ask.hidden = true;
+      if (guess) { guess = null; told(); }
+      set('off', active ? message : '');
+      if (focused) button.focus();
+      try { r?.abort(); } catch { /* it had already ended */ }
+    }
+    const stop = () => cut('');
+    function ended() {
+      const code = trouble, unsure = !!guess, why = reason;
+      if (local && (code === 'service-not-allowed' || code === 'language-not-supported')) {
+        localFailed = true; cut('');
+        return online(`Your browser couldn’t turn ${nameOf(lang)} into text on this computer.`);
+      }
+      cut(why && heard ? why + ' Read it through, then save.'
+        : heard && (!code || code === 'no-speech' || code === 'aborted') ? `Stopped listening. ${unsure ? 'The last words may be wrong, so read' : 'Read'} it through, then save.`
+        : { 'not-allowed': 'The microphone is blocked for this page. Allow it in your browser’s site settings, next to the address, then press Speak again.',
+            'service-not-allowed': 'This browser doesn’t allow speech to text here. ' + TIP,
+            'audio-capture': 'No microphone was found. Connect one or turn it on, then press Speak again.',
+            network: 'The online speech service can’t be reached. Check your internet connection. ' + TIP,
+            'language-not-supported': `This browser can’t turn ${nameOf(lang)} into text. Choose another language below.`,
+            'no-speech': 'Nothing was heard. Check that your microphone is on, then press Speak again.',
+          }[code] || (code && code !== 'aborted' ? 'Listening didn’t work. Press Speak to try again. ' + TIP : 'Nothing was heard. Press Speak to try again.'));
+    }
+
+    // ---- questions ----
+    function question(text, ...choices) {
+      const say = bb.el('p', '', text), row = bb.el('div', 'row');
+      for (const [label, act] of choices) {
+        const b = bb.el('button', 'plain-button', label); b.type = 'button';
+        b.onclick = () => { ask.hidden = true; button.focus(); act(); };
+        row.append(b);
+      }
+      ask.setAttribute('aria-label', text); ask.replaceChildren(say, row); ask.hidden = false;
+      set('busy', ''); ask.focus();
+    }
+    const cancel = ['Cancel', () => cut('')];
+    function online(because = '') {
+      turn++;
+      if (recall('online-speech') === 'yes' && !because) return listen(false);
+      question(`${because ? because + ' It can use' : 'To turn speech into text, this browser uses'} its maker’s online service, which means the recording leaves this computer. Only the text comes back here. Continue?`,
+        ['Continue', () => { remember('online-speech', 'yes'); choices(); listen(false); }], cancel);
+    }
+    function offerDownload() {
+      question(`Your browser can turn ${nameOf(lang)} into text on this computer, so the recording never leaves it. It needs a one-time download first.`,
+        ['Download', download], ['Use the online service', () => online()], cancel);
+    }
+    async function download() {
+      const mine = ++turn, name = nameOf(lang), ask = extra => Recognizer.install({ langs: [lang], processLocally: true, ...extra });
+      set('busy', `Downloading ${name}. You can keep typing.`);
+      let ok = false;
+      try { ok = await ask({ quality: 'dictation' }) || await ask({}); } catch { /* the same as a refused download */ }
+      if (mine !== turn) return;
+      if (ok) return set('off', `${name} is ready. Press Speak to begin.`);
+      question(`The download of ${name} didn’t work. You can try again later.`, ['Use the online service', () => online()], cancel);
+    }
+
+    // ---- language ----
+    const language = bb.el('select'), label = bb.el('label', '', 'Speaking '), forget = bb.el('button', '', 'Ask again before using the online service');
+    function choices() { forget.hidden = recall('online-speech') !== 'yes'; }
+    for (const tag of new Set([lang, ...(navigator.languages || []), ...LANGUAGES])) {
+      const o = bb.el('option', '', nameOf(tag)); o.value = o.lang = tag; language.append(o);
+    }
+    language.value = lang;
+    language.onchange = () => { lang = language.value; localFailed = false; remember('speech-language', lang); cut('Language changed. Press Speak to begin.'); };
+    forget.type = 'button'; forget.onclick = () => { remember('online-speech', null); choices(); cut(''); status.textContent = 'You’ll be asked first next time.'; language.focus(); };
+    label.append(language); choices();
+
+    if (Recognizer) {
+      const row = bb.el('div', 'voice-language quiet'); row.append(label, forget); options.append(row);
+      button.onclick = press; set('off', '');
+      document.addEventListener('keydown', e => {
+        if (e.key !== 'Escape' || e.isComposing || state === 'off') return;
+        e.preventDefault(); e.stopImmediatePropagation();
+        if (state === 'on') finish(); else if (state === 'busy') cut('');
+      }, true);
+      addEventListener('pagehide', stop);
+      document.addEventListener('visibilitychange', () => { if (document.hidden && recognizer) cut('Stopped listening, because you left the page.'); });
+    } else {
+      button.hidden = true; status.textContent = 'This browser can’t turn speech into text. ' + TIP;
+    }
+    return { field, button, status, options, show, stop };
+  }
+
+  function microphone() {
+    const ns = 'http://www.w3.org/2000/svg', svg = document.createElementNS(ns, 'svg'), path = document.createElementNS(ns, 'path');
+    svg.setAttribute('viewBox', '0 0 20 26'); svg.setAttribute('aria-hidden', 'true');
+    path.setAttribute('d', 'M10 1.5a4 4 0 0 1 4 4v6a4 4 0 0 1-8 0v-6a4 4 0 0 1 4-4ZM2 11.5a8 8 0 0 0 16 0M10 19.5v5M5.5 24.5h9');
+    svg.append(path); return svg;
+  }
+  return { attach };
+})();
+"####),
+        "feedback.js" => .Some(r####"// The side panel: what the selected steps do, whether that's right, and what should change.
+// See "The page" in the design document.
+(() => {
+  const panel = document.querySelector('#panel'), board = document.querySelector('#board-screen');
+  const el = bb.el, quote = text => `“${text}”`, plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+  const command = /Mac|iPhone|iPad/.test(navigator.platform) ? 'Cmd' : 'Ctrl';
+  const make = (cls, text, act) => { const b = el('button', cls, text); b.type = 'button'; b.onclick = act; return b; };
+
+  // Copies `text`. When the browser refuses, shows it in `holder`, selected and ready to copy by hand.
+  bb.copy = async (text, holder) => {
+    holder.replaceChildren();
+    try { await navigator.clipboard.writeText(text); return true; } catch { /* shown below */ }
+    const label = el('label', '', `Press ${command}+C to copy this:`), box = el('textarea', 'field');
+    box.readOnly = true; box.rows = 6; box.value = text;
+    label.append(box); holder.append(label); box.focus(); box.select();
+    return false;
+  };
+
+  let part = '', steps = [], chart = null, key = '';
+  let queue = Promise.resolve(), saving = '';
+  const removed = [];       // feedback removed since this chart was opened, for Undo
+  const replies = new Map(); // words typed in answer to a coding agent, by feedback id: {part, text}
+
+  // Words not saved yet, by selection: {part, text, titles}. They survive a reload of the page.
+  const drafts = new Map((() => { try { return JSON.parse(sessionStorage.getItem('veinboard.drafts')) || []; } catch { return []; } })());
+  const keyOf = (p, list) => list.length ? JSON.stringify([p, ...list.map(s => s.id).sort()]) : '';
+  const names = titles => titles.map(quote).join(', ');
+  function draft(at, text, about) {
+    drafts.delete(at); if (text.trim()) drafts.set(at, { text, ...about });
+    try { sessionStorage.setItem('veinboard.drafts', JSON.stringify([...drafts])); } catch { /* still kept until the page closes */ }
+  }
+
+  // ---- the pieces, made once so that typing is never interrupted ----
+  const say = el('div', 'say'), check = el('div', 'check'), verdict = el('div', 'verdict'), mixed = el('p', 'quiet small');
+  const right = make('', '✓ Right', () => mark('right')), wrong = make('wrong', '✗ Wrong', () => mark('wrong'));
+  const write = el('div', 'write'), box = el('textarea', 'field'), label = el('label', 'quiet', 'What should change?'), line = el('div', 'line');
+  const save = make('main-button', 'Save feedback', () => submit()), told = el('p', 'told'), other = el('p', 'quiet small');
+  const list = el('div', 'saved'), copy = make('plain-button', 'Copy all feedback', copyAll), copied = el('p', 'told'), byHand = el('div');
+  const voice = bb.voice.attach(box);
+
+  say.setAttribute('aria-live', 'polite'); say.setAttribute('aria-atomic', 'true'); say.tabIndex = -1;
+  verdict.setAttribute('role', 'group'); verdict.setAttribute('aria-label', 'Is this right?'); verdict.append(right, wrong);
+  right.setAttribute('aria-keyshortcuts', 'R'); wrong.setAttribute('aria-keyshortcuts', 'W'); box.setAttribute('aria-keyshortcuts', 'N');
+  right.title = 'Or press R'; wrong.title = 'Or press W'; save.title = `Or press ${command}+Enter in the box`;
+  box.id = 'what-should-change'; box.rows = 3; label.htmlFor = box.id;
+  told.setAttribute('role', 'status'); copied.setAttribute('role', 'status');
+  line.append(voice.field, voice.button); write.append(label, line, voice.status, voice.options, save, told, other);
+  check.append(verdict, mixed, write);
+  panel.append(el('h2', 'poster', 'What happens here'), say, check, list);
+  const tell = (text, bad) => { told.textContent = text; told.classList.toggle('bad', !!bad); };
+
+  // On a narrow page the panel is below the chart, so say what is selected and offer to go there.
+  const jump = make('jump', '', () => { say.scrollIntoView({ block: 'start' }); say.focus({ preventScroll: true }); }), jumpTitle = el('b');
+  let inView = true;
+  jump.append(jumpTitle, el('span', '', 'See more ↓')); jump.hidden = true; board.append(jump);
+  new IntersectionObserver(seen => { inView = seen.at(-1).isIntersecting; paintJump(); }, { rootMargin: '0px 0px -80px 0px' }).observe(panel);
+  function paintJump() { jump.hidden = inView || !steps.length; }
+
+  // ---- what is selected ----
+  bb.on('selection', now => pick(now.part, now.steps));
+  bb.on('chart', reply => {
+    if (reply.part === 'ai-test') return;
+    if (chart?.part !== reply.part) { removed.length = 0; copied.textContent = ''; byHand.replaceChildren(); }
+    chart = reply;
+    const all = reply.saved?.chart.steps || [];
+    pick(reply.part, part === reply.part ? steps.map(s => all.find(x => x.id === s.id)).filter(Boolean) : []);
+  });
+  bb.on('open-ai', () => voice.stop());
+
+  function pick(nextPart, nextSteps) {
+    const next = keyOf(nextPart, nextSteps), moved = next !== key;
+    if (moved) voice.stop();          // before anything changes, so the last words stay with their own steps
+    part = nextPart; steps = nextSteps; key = next;
+    paint();
+    if (moved) { tell(''); fill(); }
+  }
+  const titles = () => steps.map(s => s.title);
+  function fill() { box.readOnly = !!key && saving === key; voice.show(drafts.get(key)?.text || ''); hint(); }
+  box.addEventListener('input', () => { if (!key) return; draft(key, box.value, { part, titles: titles() }); if (told.textContent) tell(''); hint(); bb.emit('typed'); });
+  // Words nobody has saved yet, in the box or in an answer: Send means those as well.
+  const answered = () => [...replies].filter(([, r]) => r.text.trim());
+  bb.unsaved = () => (key && box.value.trim() ? 1 : 0) + answered().length;
+  bb.saveNow = async () => {
+    for (const [id, r] of answered()) await saveReply(r.part, id, r.text.trim());
+    return key && box.value.trim() ? submit() : true;
+  };
+  async function saveReply(at, id, text) { const reply = await bb.post('/api/feedback/reply', { part: at, id, text }); replies.delete(id); changed(reply); paint(); bb.emit('typed'); }
+
+  // Points out words that belong to other steps, so nothing typed is forgotten.
+  function hint() {
+    other.replaceChildren();
+    const mine = drafts.get(key);
+    if (mine) { if ([...mine.titles].sort().join() !== titles().sort().join()) other.append(`You wrote this about ${names(mine.titles)}.`); return; }
+    const found = [...drafts].reverse().find(([at, d]) => d.part === part && at !== key && at !== saving);
+    if (!found) return;
+    other.append(`You have unsaved words on ${names(found[1].titles)}. `, make('link', 'Use them here', () => {
+      draft(found[0], ''); draft(key, found[1].text, { part, titles: titles() }); fill(); box.focus();
+    }));
+  }
+
+  // ---- painting ----
+  // Rebuilds `node` only when `data` changed, so progress updates don't move the focus or repeat announcements.
+  function redraw(node, data, build) {
+    const now = JSON.stringify(data);
+    if (node.drawn === now) return;
+    const focus = node.contains(document.activeElement) && document.activeElement.id;
+    node.drawn = now; node.replaceChildren(...build());
+    if (focus) document.getElementById(focus)?.focus({ preventScroll: true });
+  }
+  const verdictOf = id => chart?.part === part ? chart.marks.find(m => m.step === id)?.verdict : undefined;
+  function paint() {
+    const n = steps.length, ready = !!chart?.saved;
+    check.hidden = !n;
+    redraw(say, [ready, steps.map(s => [s.title, s.explain])], () => {
+      if (!n) return [el('p', 'quiet', !ready ? 'When the chart is ready, pick a step to check it.' : `Pick a step to see what it does and say if that’s right. To give the same feedback on several steps, turn on “Select several”, or hold ${command} while you click.`)];
+      const items = el('ul'); (n === 1 ? steps[0].explain : titles()).forEach(text => items.append(el('li', '', text)));
+      return [el('p', 'title', n === 1 ? steps[0].title : `${n} steps selected`), items, ...(n > 1 ? [el('p', 'quiet small', `What you mark or write below applies to all ${n}.`)] : [])];
+    });
+    jumpTitle.textContent = n === 1 ? steps[0].title : `${n} steps selected`; paintJump();
+
+    const count = v => steps.filter(s => verdictOf(s.id) === v).length, r = count('right'), w = count('wrong'), again = count('again');
+    for (const [b, c] of [[right, r], [wrong, w]]) b.setAttribute('aria-pressed', c && c === n ? 'true' : c ? 'mixed' : 'false');
+    const rest = n - r - w;
+    mixed.textContent = [
+      r < n && w < n && r + w ? [r && `${r} right`, w && `${w} wrong`, rest && `${rest} not checked`].filter(Boolean).join(', ') + '.' : '',
+      again ? (n === 1 ? 'This step has changed since you checked it.' : `${again} of these changed since you checked them.`) : ''].filter(Boolean).join(' ');
+
+    const saved = chart?.feedback || [];
+    redraw(list, [chart?.part, saved, removed, [...replies.keys()]], () => {
+      if (!saved.length && !removed.length) return ready ? [copy, copied, byHand] : [];
+      const items = el('ul');
+      for (const f of saved) {
+        const li = el('li', f.state || ''), done = f.state === 'done', b = make('link', done ? 'That’s right, remove it' : 'Remove', () => remove(f));
+        b.setAttribute('aria-label', `Remove feedback: ${f.text}`); b.dataset.id = f.id;
+        li.append(el('p', 'words', f.text), el('p', 'quiet small', names(f.titles)));
+        for (const t of f.talk || []) { const p = el('p', t.by ? 'answer' : 'answer mine'); p.append(el('b', '', t.by || 'You'), ' ', t.text); li.append(p); }
+        if (replies.has(f.id)) li.append(replyBox(f));
+        else if (f.state) li.append(make('link', done ? 'Not right yet' : 'Answer', () => { replies.set(f.id, { part: f.part, text: '' }); paint(); document.getElementById('reply-' + f.id)?.focus(); }), ' ');
+        li.append(b); items.append(li);
+      }
+      for (const f of removed) {
+        const li = el('li', 'quiet'), b = make('link', 'Undo', () => restore(f)); b.f = f;
+        b.setAttribute('aria-label', `Undo removing: ${f.text}`);
+        li.append(el('p', 'small gone', `Removed: ${f.text}`), b); items.append(li);
+      }
+      return [el('h2', 'poster', 'Saved feedback'), items, copy, copied, byHand];
+    });
+  }
+
+  // The box for answering a coding agent. Its words survive the list being drawn again.
+  function replyBox(f) {
+    const holder = el('div', 'reply'), label = el('label', 'quiet small', f.state === 'question' ? 'Your answer' : 'What still isn’t right?'), field = el('textarea', 'field'), row = el('div', 'acts');
+    field.id = label.htmlFor = 'reply-' + f.id; field.rows = 2; field.value = replies.get(f.id).text; field.oninput = () => { replies.get(f.id).text = field.value; bb.emit('typed'); };
+    row.append(make('plain-button', 'Save', () => {
+      const text = field.value.trim(); if (!text) { field.focus(); return; }
+      send(() => saveReply(f.part, f.id, text), listFailed);
+    }), make('link', 'Cancel', () => { replies.delete(f.id); paint(); bb.emit('typed'); }));
+    holder.append(label, field, row); return holder;
+  }
+
+  // ---- sending ----
+  // One request at a time, so quick presses arrive in order. A reply for a chart that is no longer open is left alone.
+  const send = (work, failed = text => tell(text, true)) => queue = queue.then(work).catch(e => failed(e.message));
+  const listFailed = text => { copied.textContent = text; };
+  function changed(reply) { if (reply.part === part) bb.emit('chart', reply); }
+
+  function mark(v) {
+    const at = part, ids = steps.map(s => s.id);
+    if (!ids.length) return;
+    send(async () => {
+      const all = part === at && ids.every(id => verdictOf(id) === v);
+      changed(await bb.post('/api/mark', { part: at, steps: ids, verdict: all ? '' : v })); tell('');
+    });
+  }
+  async function submit() {
+    if (saving || !key) return false;
+    voice.stop();
+    const text = box.value.trim(), at = key, about = { part, steps: steps.map(s => s.id) }, on = names(titles());
+    if (!text) { tell('Write or say what should change first.', true); box.focus(); return false; }
+    saving = at; box.readOnly = true; save.setAttribute('aria-disabled', 'true'); tell('Saving…');
+    const done = () => { saving = ''; box.readOnly = false; save.removeAttribute('aria-disabled'); };
+    try {
+      const reply = await bb.post('/api/feedback', { ...about, text });
+      done(); draft(at, '');
+      if (key === at) voice.show('');
+      changed(reply); hint();
+      tell(key === at ? 'Saved.' : `Saved your feedback on ${on}.`); bb.emit('typed');
+      return true;
+    } catch (e) {
+      done(); hint();
+      tell(key === at ? `Not saved. ${e.message} Your words are still in the box.` : `Your feedback on ${on} wasn’t saved. ${e.message} Select the same steps again to find your words.`, true);
+      return false;
+    }
+  }
+  function remove(f) {
+    send(async () => {
+      const reply = await bb.post('/api/feedback/remove', { part: f.part, id: f.id });
+      if (f.part !== part) return;
+      removed.push(f); changed(reply); paint();
+      [...list.querySelectorAll('.link')].find(b => b.f === f)?.focus();
+    }, listFailed);
+  }
+  function restore(f) {
+    send(async () => {
+      const reply = await bb.post('/api/feedback', { part: f.part, steps: f.steps, text: f.text });
+      if (removed.includes(f)) removed.splice(removed.indexOf(f), 1);
+      changed(reply); paint();
+      if (f.part === part) list.querySelector(`[data-id="${CSS.escape(reply.feedback.at(-1)?.id || '')}"]`)?.focus();
+    }, listFailed);
+  }
+  async function copyAll() {
+    copied.textContent = '';
+    try { copied.textContent = await bb.copy((await bb.get('/api/findings')).text, byHand) ? 'Copied. Paste it to whoever changes the code, or to your AI.' : ''; }
+    catch (e) { copied.textContent = e.message; }
+  }
+
+  // ---- keys ----
+  box.addEventListener('keydown', e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !e.isComposing) { e.preventDefault(); submit(); } });
+  document.addEventListener('keydown', e => {
+    if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey || e.repeat || e.isComposing || !steps.length || board.hidden) return;
+    if (e.target.closest?.('input:not([type=checkbox], [type=radio], [type=button]), textarea, select, [contenteditable]') || document.querySelector('dialog[open]')) return;
+    const act = { r: () => mark('right'), w: () => mark('wrong'), n: () => box.focus() }[e.key.toLowerCase()];
+    if (act) { e.preventDefault(); act(); }
+  });
+  addEventListener('beforeunload', e => { if (drafts.size) e.preventDefault(); });
+  paint();
+})();
+"####),
+        "agent.js" => .Some(r####"// The coding agent the program is written with: whether it's there, sending it the review, and
+// connecting it. Also notices when it has changed a chart. See "Working with a coding agent" in the design.
+(() => {
+  const el = bb.el, box = el('section', 'agent'), lead = el('p', 'lead'), more = el('p', 'quiet small'), acts = el('div', 'acts'), told = el('p', 'told');
+  const make = (cls, text, act) => { const b = el('button', cls, text); b.type = 'button'; b.onclick = act; return b; };
+  box.setAttribute('aria-label', 'Your coding agent'); lead.setAttribute('role', 'status'); told.setAttribute('role', 'status');
+  box.append(lead, more, acts, told); box.hidden = true;
+  document.querySelector('#panel').append(box);
+  let now = null, drawn = '', timer = 0, missed = 0, busy = false;
+
+  const WORDS = { 'Claude Code': '/veinboard', Codex: '$veinboard' };
+  const call = name => WORDS[name] ? `type ${WORDS[name]} there` : 'ask it there to get your VeinBoard feedback';
+  const changes = n => n === 1 ? '1 change' : `${n} changes`;
+
+  function paint() {
+    if (!now) return;
+    const typed = bb.unsaved?.() || 0, ready = now.tools.filter(t => t.connected), name = now.name || ready[0]?.label || '';
+    const key = JSON.stringify([now, typed, busy]);
+    if (key === drawn) return;
+    const held = acts.contains(document.activeElement);
+    drawn = key; box.hidden = false;
+    const say = (a, b = '', ...buttons) => { if (lead.textContent !== a) lead.textContent = a; more.textContent = b; acts.replaceChildren(...buttons); if (held) (buttons[0] || lead).focus?.({ preventScroll: true }); };
+    if (!name) return say('Do you change the code with an AI?', 'Connect it, and your feedback goes straight to it. Its answers appear here.', ...bb.connectors());
+
+    const { state, sent, what, open } = now, fresh = now.fresh + typed, waits = state === 'waiting', gone = state === 'gone' || state === 'none';
+    const button = busy ? null
+      : fresh ? make('main-button', open > now.fresh ? `Send ${fresh} more to ${name}` : `Send ${changes(fresh)} to ${name}`, send)
+      : open && waits ? make('plain-button', `Send ${changes(open)} again`, send)
+      : !open && waits ? make('plain-button', 'It looks right, nothing to change', send) : null;
+    const buttons = button ? [button] : [];
+    if (sent === 'sent') return say(`Sent to ${name}`, waits ? 'It’s picking it up now.' : gone ? `It isn’t listening right now. Open ${name} in this program’s folder and ${call(name)}, and it gets this.` : `It gets this when it’s done with what it’s doing. If nothing happens, ${call(name)}.`, ...(typed || now.fresh ? buttons : []));
+    if (waits) return say(`${name} is waiting for you`, open || typed ? 'It changes the code when you press Send, and answers here.' : 'Check the steps and say what should change. When it all looks right, tell it so.', ...buttons);
+    if (sent === 'taken' && what === 'feedback' && !gone) return say(`${name} has your feedback`, 'It’s working on it. New charts and answers appear here by themselves.', ...buttons);
+    if (sent === 'taken' && what === 'right' && !open) return say(`${name} knows that it looks right`, `To check again after more changes, ${call(name)}.`, ...buttons);
+    if (state === 'none') return say(`${name} is set up for this program`, `Open it in this program’s folder and ${call(name)}. Then you can send it your feedback from here.`, ...buttons);
+    say(gone ? `${name} isn’t connected right now` : `${name} is connected`, gone ? `Open it in this program’s folder and ${call(name)}.` : `When you’re ready, send it what should change.`, ...buttons);
+  }
+
+  async function send() {
+    if (busy) return;
+    busy = true; told.textContent = ''; paint();
+    try {
+      // Words still in the box count too: whoever presses Send means those as well.
+      if (bb.unsaved?.() && !await bb.saveNow()) { busy = false; paint(); return; }
+      now = await bb.post('/api/send');
+    } catch (e) { told.textContent = `Not sent. ${e.message}`; }
+    busy = false; paint(); clearTimeout(timer); timer = setTimeout(look, 500); // an agent that waits has it by then
+  }
+
+  // Buttons that set the project up for a coding agent, for this box and the "Choose your AI" screen.
+  bb.connectors = () => {
+    const tools = now?.tools || [], here = tools.filter(t => t.found);
+    return (here.length ? here : tools).map(t => {
+      const b = make('plain-button', t.connected ? `Connect ${t.label} again` : `Connect ${t.label}`, async () => {
+        if (b.getAttribute('aria-disabled')) return;
+        b.setAttribute('aria-disabled', 'true');
+        const out = b.closest('.agent') ? told : b.parentElement.nextElementSibling;
+        try { out.textContent = (await bb.post('/api/connect', { tool: t.id })).text; } catch (e) { out.textContent = e.message; }
+        b.removeAttribute('aria-disabled'); look();
+      });
+      return b;
+    });
+  };
+
+  async function look() {
+    clearTimeout(timer);
+    try {
+      const was = now; now = await bb.get('/api/agent'); missed = 0; bb.agent = now;
+      if (was && was.stamp !== now.stamp && !document.hidden) bb.emit('refresh');
+      if (was && (was.state !== now.state || was.name !== now.name)) bb.emit('agent');
+      // Someone who went to do something else sees in the tab that it's their turn.
+      if (document.hidden && was && was.state !== 'waiting' && now.state === 'waiting' && !document.title.startsWith('● ')) document.title = '● ' + document.title;
+      paint(); if (!was) bb.emit('agent');
+    } catch (e) {
+      if (++missed === 2) { box.hidden = false; drawn = ''; lead.textContent = 'VeinBoard has stopped'; more.textContent = 'Start it again and use the new page. Everything you saved is kept.'; acts.replaceChildren(); }
+    }
+    timer = setTimeout(look, missed > 1 ? 10000 : 2000);
+  }
+  bb.on('typed', paint); bb.on('selection', () => setTimeout(paint));
+  bb.on('chart', () => { if (now) look(); });
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) { document.title = document.title.replace(/^● /, ''); look(); } });
+  addEventListener('pagehide', () => bb.leave());
+  addEventListener('pageshow', e => { if (e.persisted) look(); });
+  look();
+})();
+"####),
+        "connect.js" => .Some(r####"// The "Choose your AI" screen, opened by the `open-ai` event. See "The page" in the design document.
+(() => {
+  const screen = document.querySelector('#screen'), board = document.querySelector('#board-screen');
+  const el = bb.el, KEY_NAME = 'VEINBOARD_KEY';
+  const make = (cls, text, act) => { const b = el('button', cls, text); b.type = 'button'; b.onclick = act; return b; };
+  // Text in which `commands` look like something to type and web addresses can be opened.
+  const rich = text => text.split(/(`[^`]+`|https:\/\/[^\s,;)]*[^\s,;).])/).map((bit, i) => {
+    if (i % 2 === 0) return bit;
+    if (bit[0] === '`') return el('code', '', bit.slice(1, -1));
+    const a = el('a', '', bit); a.href = bit; a.target = '_blank'; a.rel = 'noreferrer'; return a;
+  });
+  const para = (cls, text) => { const e = el('p', cls); e.append(...rich(text)); return e; };
+  let ai = null, rows = [], current = null, running = null, opener = null, scrolled = 0, visit = 0;
+
+  // ---- opening and closing ----
+  // The screen is an entry in the browser's history, so the Back button closes it.
+  if (history.state?.ai) history.replaceState({ ...history.state, ai: false }, '');
+  bb.on('open-ai', () => {
+    if (!screen.hidden) return;
+    history.pushState({ ...history.state, ai: true }, '');
+    open();
+  });
+  addEventListener('popstate', e => { if (e.state?.ai && screen.hidden) open(); else if (!e.state?.ai && !screen.hidden) shut(); });
+  const close = () => history.back();
+  function open() {
+    opener = document.activeElement; scrolled = scrollY;
+    board.hidden = true; screen.hidden = false; scrollTo(0, 0);
+    load();
+  }
+  function shut() {
+    visit++; running?.(); running = null; screen.hidden = true; screen.replaceChildren(); board.hidden = false; scrollTo(0, scrolled);
+    (opener?.isConnected && opener !== document.body ? opener : document.querySelector('#ai-button'))?.focus({ preventScroll: true });
+  }
+  async function load() {
+    const mine = ++visit, title = el('h2', 'poster', 'Choose your AI'), say = el('p', 'intro', 'Getting your choices…'), body = el('div');
+    title.tabIndex = -1; say.setAttribute('role', 'status');
+    screen.setAttribute('aria-label', 'Choose your AI');
+    screen.replaceChildren(make('link', '← Back to the board', close), title, say, body);
+    title.focus({ preventScroll: true });
+    try { ai = await bb.get('/api/ai'); }
+    catch (e) { if (mine === visit) { say.textContent = e.message; body.append(make('plain-button', 'Try again', load)); } return; }
+    if (mine !== visit) return;
+    say.removeAttribute('role'); current = say;
+    draw(body);
+  }
+
+  // ---- the list ----
+  const isLocalHost = host => /^(localhost|.*\.localhost|127(\.\d+){3}|\[::1\])$/i.test(host);
+  const hostOf = address => { try { return new URL(address).hostname; } catch { return ''; } };
+  const same = p => ai.settings.preset === p.settings.preset && (ai.settings.kind === p.settings.kind || (p.settings.preset === 'custom' && ai.presets.filter(x => x.settings.preset === 'custom').length === 1));
+  const GROUPS = [
+    ['Ready on this computer', '', p => p.found],
+    ['Free and open-source, on this computer', 'No account and no cost. The AI runs on this computer.', p => p.local],
+    ['A subscription you already have', 'Used through the AI’s own command-line tool.', p => p.settings.kind === 'cli'],
+    ['An API key', 'The provider charges you for what you use.', p => p.settings.kind === 'api'],
+    ['Through MCP', 'Your AI app does the work and sends the charts here.', p => p.settings.kind === 'mcp'],
+    ['Not listed here', '', () => true]];
+  function groupOf(p) {
+    if (p.settings.preset === 'custom') return 5;
+    if (p.settings.kind === 'mcp') return 4;
+    return GROUPS.findIndex(g => g[2](p));
+  }
+  // Where the code goes, for the address and model as they are now.
+  function where(p, address = p.settings.base_url, model = p.settings.model) {
+    if (p.settings.kind === 'mcp') return 'Your code goes wherever your AI app sends it.';
+    if (p.settings.preset === 'custom') return 'Where your code goes depends on what you connect.';
+    if (!p.local) return 'Your code is sent to this AI’s online service.';
+    if (address && !isLocalHost(hostOf(address))) return `Your code is sent to ${hostOf(address) || 'that address'}.`;
+    if (/[-:]cloud$/i.test(model)) return 'This model runs online, so your code leaves this computer.';
+    return 'Your code never leaves this computer.';
+  }
+  function draw(body) {
+    rows = []; const groups = GROUPS.map(() => []);
+    for (const p of ai.presets) { const row = option(p); rows.push(row); groups[groupOf(p)].push(row.li); }
+    body.replaceChildren(...groups.flatMap((items, i) => {
+      if (!items.length) return [];
+      const list = el('ul'), head = el('h3', 'poster', GROUPS[i][0]); head.id = 'ai-group-' + i; list.setAttribute('aria-labelledby', head.id);
+      list.append(...items); return [head, ...(GROUPS[i][1] ? [el('p', 'quiet small', GROUPS[i][1])] : []), list];
+    }));
+    tags();
+  }
+  function option(p) {
+    const li = el('li'), button = make('choice', '', () => toggle(row)), tag = el('span', 'tag'), setup = el('div', 'setup'), blurb = el('small');
+    blurb.append(...p.blurb.split('`').map((bit, i) => i % 2 ? el('code', '', bit) : bit));
+    const place = el('small', '', /your code/i.test(p.blurb) ? '' : where(p)), row = { p, li, button, tag, setup, place, name: p.settings.preset + ' ' + p.settings.kind };
+    button.setAttribute('aria-expanded', 'false'); setup.hidden = true;
+    button.append(el('b', '', p.settings.label), tag, blurb, place); li.append(button, setup);
+    return row;
+  }
+  function tags() {
+    current.textContent = `It reads your program and explains it in plain words. ${ai.settings.kind ? `You’re using ${ai.settings.label} now.` : 'Nothing is chosen yet.'}`;
+    for (const { p, tag } of rows) {
+      const now = !!ai.settings.kind && same(p), open = p.settings.kind === 'mcp' || p.settings.preset === 'custom';
+      tag.textContent = now ? 'In use' : open ? '' : p.found ? 'Ready' : p.settings.key_env ? 'Needs a key' : 'Not set up yet';
+      tag.classList.toggle('now', now);
+    }
+  }
+  function toggle(row) {
+    const opening = row.setup.hidden;
+    for (const r of rows) {
+      const on = r === row && opening;
+      r.setup.hidden = !on; r.li.classList.toggle('open', on); r.button.setAttribute('aria-expanded', String(on));
+      if (!on && r.key) r.key.value = '';
+    }
+    if (opening && !row.setup.firstChild) (row.p.settings.kind === 'mcp' ? mcp : form)(row);
+    if (opening) row.li.scrollIntoView({ block: 'nearest' });
+  }
+
+  // ---- setting one up ----
+  let ids = 0;
+  function field(into, text, value, help, type = 'text') {
+    const label = el('label', '', text), input = el('input', 'field'), note = el('p', 'quiet small', help); input.id = 'ai-field-' + ++ids; note.id = input.id + '-help';
+    input.type = type; input.value = value; input.autocomplete = 'off'; input.spellcheck = false; input.setAttribute('autocapitalize', 'off');
+    label.htmlFor = input.id; input.setAttribute('aria-describedby', note.id); into.append(label, input, note);
+    return Object.assign(input, { note });
+  }
+  // What to do first, or how things stand, in the preset's own words.
+  function nextStep(row) {
+    const box = el('div'), { kind, preset, key_env } = row.p.settings;
+    const paint = () => {
+      const help = row.p.help, missing = !row.p.found && kind !== 'mcp' && preset !== 'custom' && !key_env;
+      box.replaceChildren(...(!help ? [] : missing ? [para('next', `Do this first: ${help}`), make('link', 'I’ve done it, check again', again)] : [para('quiet small', help)]));
+    };
+    async function again(e) {
+      const b = e.currentTarget; b.textContent = 'Checking…';
+      try {
+        const now = await bb.get('/api/ai'); if (!row.setup.isConnected) return;
+        ai = now; for (const r of rows) r.p = ai.presets.find(p => p.settings.preset + ' ' + p.settings.kind === r.name) || r.p;
+        tags();
+        if (row.p.found) { paint(); box.prepend(el('p', 'next', `${row.p.settings.label} is ready.`)); box.tabIndex = -1; box.focus(); }
+        else b.textContent = 'Not found yet. Check again';
+      } catch (x) { b.textContent = `${x.message} Check again`; }
+    }
+    paint(); return box;
+  }
+
+  function form(row) {
+    const p = row.p, custom = p.settings.preset === 'custom', now = same(p) && !!ai.settings.kind, start = now ? { ...p.settings, ...ai.settings } : p.settings;
+    const f = el('form'), api = el('div'), cli = el('div'), warn = el('p', 'quiet small'); f.noValidate = true; warn.setAttribute('role', 'status');
+    let kind = start.kind === 'api' ? 'api' : 'cli', model, address, command, needsKey;
+    f.append(nextStep(row));
+
+    if (custom) {
+      const set = el('fieldset'); set.append(el('legend', '', 'How should VeinBoard reach it?'));
+      for (const [value, text] of [['cli', 'By running a command'], ['api', 'At a web address that works like OpenAI’s']]) {
+        const label = el('label', 'pick'), radio = el('input'); radio.type = 'radio'; radio.name = 'ai-kind'; radio.checked = kind === value;
+        radio.onchange = () => { kind = value; paint(); }; label.append(radio, text); set.append(label);
+      }
+      f.append(set);
+    }
+    f.append(cli, api);
+    if (custom || p.settings.kind === 'cli') {
+      let into = cli;
+      if (!custom) {
+        into = el('details'); into.append(el('summary', '', 'More options')); cli.append(into);
+        model = field(into, 'Model', start.model, 'Leave this empty to use the tool’s usual one.');
+      }
+      command = field(into, 'Command', join(start.kind === 'cli' ? start.command : []), 'It gets the question as its input and prints the answer. It is saved on this computer, so don’t put a key in it.');
+      const args = el('div', 'args'); if (custom) cli.append(args);
+      command.preview = () => { const got = split(command.value); args.replaceChildren(...(got?.length ? [el('span', '', 'Runs'), ...got.map(a => el('code', '', a))] : [])); };
+    }
+    if (custom || p.settings.kind === 'api') {
+      if (custom || p.local || !p.settings.base_url) address = field(api, 'Address', start.kind === 'api' ? start.base_url : '', p.settings.base_url ? `Usually ${p.settings.base_url}` : 'The part before “/chat/completions”, such as http://127.0.0.1:8080/v1');
+      model = field(api, 'Model', start.kind === 'api' ? start.model : '', p.local ? 'The name of a model you have downloaded.' : 'The model’s name, as your provider writes it.');
+      if (custom) {
+        const label = el('label', 'pick'); needsKey = el('input'); needsKey.type = 'checkbox'; needsKey.checked = !!start.key_env; needsKey.onchange = paint;
+        label.append(needsKey, 'It needs a key'); api.append(label);
+      }
+      if (custom || p.settings.key_env) {
+        const name = start.key_env || KEY_NAME, holder = el('div'); api.append(holder);
+        row.key = field(holder, 'API key', '', '', 'password'); row.key.holder = holder;
+        row.key.note.append('Kept only until VeinBoard closes. To keep it for good, store it in an environment variable named ', el('code', '', name), ' and start VeinBoard again.');
+        row.key.known = () => ai.key_set && same(p) && ai.settings.key_env === name;
+        row.key.onDisk = !custom && p.found;
+        row.key.name = 'ai-key';
+      }
+    }
+    f.append(warn);
+
+    const go = el('button', 'main-button', 'Save and test'), stop = make('plain-button', 'Stop', () => run.stop?.()), buttons = el('div', 'row'), result = el('div', 'result');
+    go.type = 'submit'; stop.hidden = true; result.setAttribute('role', 'status'); buttons.append(go, stop); f.append(buttons, result);
+    const run = { go, stopButton: stop, result, row, paint };
+    f.oninput = e => { e.target.removeAttribute('aria-invalid'); paint(); };
+    f.onsubmit = e => { e.preventDefault(); if (!run.busy) check(); };
+    row.setup.append(f); paint();
+
+    function paint() {
+      cli.hidden = kind !== 'cli'; api.hidden = kind !== 'api'; command?.preview();
+      if (row.key) { row.key.holder.hidden = !!needsKey && !needsKey.checked; row.key.placeholder = row.key.known() ? 'Set. Leave empty to keep using it' : row.key.onDisk ? 'Leave empty to use the one already set' : ''; }
+      if (p.local) { const now = where(p, address?.value.trim(), model?.value.trim()); row.place.textContent = now === where(p) && /your code/i.test(p.blurb) ? '' : now; }
+      const url = kind === 'api' && address?.value.trim(), host = url && hostOf(url);
+      warn.textContent = !host ? '' : isLocalHost(host) ? (custom ? 'That address is on this computer. Your code stays here unless the program there passes it on.' : '')
+        : (custom ? `Your code will be sent to ${host}.` : '') + (/^http:/i.test(url) ? ' This address isn’t encrypted, so others on the network could read your code and key.' : '');
+    }
+    function wrong(input, text) {
+      const more = input.closest('details'); if (more) more.open = true;
+      input.setAttribute('aria-invalid', 'true'); result.replaceChildren(el('p', 'bad', text)); result.said = ''; input.focus();
+    }
+    function check() {
+      const settings = { ...start, kind };
+      if (kind === 'cli') {
+        const args = split(command.value);
+        if (!args) return wrong(command, 'A quotation mark in the command has no partner.');
+        if (!args.length) return wrong(command, 'Type the command to run.');
+        if (holdsKey(command.value) || /--?(api[-_]?key|secret|auth[-_]?token)[=\s]+\S/i.test(command.value)) return wrong(command, `This command seems to hold a key, and it would be saved on this computer. Store the key in an environment variable instead.`);
+        Object.assign(settings, { command: args, style: '', base_url: '', key_env: custom ? '' : start.key_env, model: custom ? '' : model ? model.value.trim() : start.model });
+        if (custom) settings.label = args[0].split(/[\\/]/).pop().replace(/\.(exe|cmd|bat|ps1)$/i, '') || p.settings.label;
+      } else {
+        let url = address ? address.value.trim().replace(/\/+$/, '').replace(/\/chat\/completions$/i, '') : start.base_url, parsed;
+        try { parsed = new URL(url); } catch { /* checked next */ }
+        if (!parsed || !/^https?:$/.test(parsed.protocol)) return wrong(address || model, 'Type the whole address, starting with http:// or https://');
+        if (parsed.username || parsed.password || /key|token|secret/i.test(parsed.search) || holdsKey(url)) return wrong(address, 'Put the key in the key box below, not in the address.');
+        if (!model.value.trim()) return wrong(model, 'Type the name of the model to use.');
+        if (holdsKey(model.value)) return wrong(model, 'That looks like a key. Put it in the key box, and the model’s name here.');
+        const keyed = needsKey ? needsKey.checked : !!p.settings.key_env;
+        Object.assign(settings, { base_url: url, model: model.value.trim(), command: [], key_env: keyed ? start.key_env || KEY_NAME : '' });
+        if (custom) Object.assign(settings, { style: start.style || 'openai', label: `${settings.model} ${isLocalHost(parsed.hostname) ? 'on this computer' : `at ${parsed.host}`}` });
+      }
+      const key = row.key && kind === 'api' && settings.key_env ? row.key.value.trim() : '';
+      if (settings.key_env && !key && !custom && !row.key.onDisk && !(row.key.known() && sameHome(settings))) {
+        return wrong(row.key, row.key.known() ? 'Type the key for this address. The one you typed before was for another.' : `Type your key, or store it in ${settings.key_env} and start VeinBoard again.`);
+      }
+      saveAndTest(run, settings, key);
+    }
+  }
+
+  // Mirrors what VeinBoard refuses to write to disk, so the reason can be given next to the right box.
+  const holdsKey = text => /(^|[^\w-])(sk-|sk_|AIza|gh[pou]_|github_pat_|xai-|gsk_|hf_|AKIA|pk-|rk_)[\w-]{12,}/.test(text) || (text.match(/[a-z0-9]{30,}/gi) || []).some(run => /(\d.*){3}/.test(run));
+  // VeinBoard keeps a typed key only for the AI and address it was typed for.
+  const sameHome = s => ['kind', 'preset', 'style', 'base_url'].every(k => s[k] === ai.settings[k]);
+  const unchanged = s => ['kind', 'preset', 'command', 'style', 'base_url', 'model', 'key_env'].every(k => JSON.stringify(s[k]) === JSON.stringify(ai.settings[k]));
+  const post = async (settings, key) => { ai = await bb.post('/api/ai', { settings, key }); tags(); bb.emit('ai', ai); };
+  async function saveAndTest(run, settings, key) {
+    const { go, stopButton, result, row } = run, mine = visit, gone = () => mine !== visit;
+    const say = (text, cls, ...more) => { if (result.said !== text) result.replaceChildren(para(cls, text), ...more); result.said = text; };
+    const free = () => { if (stopButton.contains(document.activeElement)) go.focus(); run.busy = false; run.stop = null; stopButton.hidden = true; go.removeAttribute('aria-disabled'); };
+    const keep = !key && ai.key_set && unchanged(settings);
+    run.busy = true; go.setAttribute('aria-disabled', 'true'); say(keep ? 'Testing…' : 'Saving…');
+    try { if (!keep) await post(settings, key); }
+    catch (e) { free(); return say(`Not saved. ${e.message}`, 'bad'); }
+    if (row.key) { row.key.value = ''; run.paint(); }
+    if (gone()) return;
+
+    let job, stopped = false, misses = 0;
+    try {
+      say(`${keep ? '' : 'Saved. '}Testing it now, which can take a minute.`);
+      job = await bb.post('/api/ai/test', {});
+      run.stop = async () => {
+        if (stopped) return; stopped = true; say('Stopping…');
+        try { await bb.post('/api/stop', { part: 'ai-test' }); } catch (e) { stopped = false; say(`Couldn’t stop it. ${e.message}`, 'bad'); }
+      };
+      running = () => { bb.post('/api/stop', { part: 'ai-test' }).catch(() => {}); };
+      stopButton.hidden = false;
+      while (job?.state === 'working' && !stopped) {
+        say(`${job.message.replace(/[.…]+$/, '')}… This can take a minute.`);
+        await new Promise(done => setTimeout(done, 1000));
+        if (gone()) return;
+        try { const began = job.started_ms, next = (await bb.get('/api/chart?part=ai-test')).job; misses = 0; if (!next || next.started_ms >= began) job = next; }
+        catch (e) { if (++misses === 3) throw e; }
+      }
+    } catch (e) { job = { state: 'failed', message: e.message }; }
+    if (gone()) return;
+    running = null; free();
+    const name = ai.settings.label;
+    if (stopped) say(`Stopped. ${name} is saved as your choice, but hasn’t been tested.`);
+    else if (job?.state === 'done') {
+      const back = el('div', 'row'); back.append(make('plain-button', 'Go to the board', close));
+      say(`It works. ${job.message}`, '', back);
+    } else say(`That didn’t work. ${job?.message || 'The test ended without an answer.'}`, 'bad', el('p', 'quiet', `Once that’s fixed, press “Save and test” again. ${name} stays saved as your choice.`));
+  }
+
+  // ---- MCP ----
+  function mcp(row) {
+    const known = row.p.settings.command.length > 1, folder = 'path/to/your/project';
+    const [program, ...args] = known ? row.p.settings.command : ['veinboard', 'mcp', folder], line = join([program, ...args]);
+    const snippet = JSON.stringify({ mcpServers: { veinboard: { command: program, args } } }, null, 2);
+    const use = make('main-button', 'Use this', async () => {
+      if (use.getAttribute('aria-disabled')) return;
+      use.setAttribute('aria-disabled', 'true'); said.textContent = 'Saving…';
+      try { await post(row.p.settings, ''); said.textContent = 'Saved. Now ask your AI app to “review this program with VeinBoard”. The charts appear on the board.'; }
+      catch (e) { said.textContent = `Not saved. ${e.message}`; }
+      use.removeAttribute('aria-disabled');
+    }), said = el('p'), buttons = el('div', 'row');
+    said.setAttribute('role', 'status'); buttons.append(use);
+    const quick = el('div', 'row'), out = el('p', 'told'), tools = bb.connectors(); out.setAttribute('role', 'status'); quick.append(...tools);
+    if (tools.length) row.setup.append(para('', 'Claude Code and Codex can be connected with one press. This adds VeinBoard to this program’s folder and changes nothing else.'), quick, out);
+    row.setup.append(copyable('For any other app, add this to its MCP settings, then start the app again:', snippet, 'settings'), ...(known ? [] : [para('quiet small', `Put your project’s own folder in place of \`${folder}\`.`)]), copyable('If the app asks for a command instead:', line, 'command'), buttons, said);
+  }
+  function copyable(text, code, what) {
+    const box = el('div'), pre = el('pre', '', code), told = el('span', 'quiet small'), byHand = el('div'), bar = el('div', 'row'); told.setAttribute('role', 'status');
+    bar.append(make('plain-button', `Copy the ${what}`, async () => { told.textContent = await bb.copy(code, byHand) ? 'Copied.' : ''; }), told);
+    box.append(el('p', '', text), pre, bar, byHand); return box;
+  }
+
+  // ---- commands ----
+  // Splits a typed command into its parts, or gives null when a quotation mark has no partner. A backslash
+  // is an ordinary character, because Windows paths are full of them, except in \" inside double quotes.
+  function split(text) {
+    const parts = []; let now = null, quote = '';
+    for (let i = 0; i < text.length; i++) {
+      const c = text[i];
+      if (quote) {
+        if (c === '\\' && quote === '"' && text[i + 1] === '"' && text.indexOf('"', i + 2) > 0) { now += '"'; i++; }
+        else if (c === quote) quote = '';
+        else now += c;
+      } else if (c === '"' || (c === "'" && (now === null || now.endsWith('=')))) { quote = c; now ??= ''; }
+      else if (/\s/.test(c)) { if (now !== null) parts.push(now); now = null; }
+      else now = (now ?? '') + c;
+    }
+    if (quote) return null;
+    if (now !== null) parts.push(now);
+    return parts;
+  }
+  const join = parts => parts.map(p => p && !/[\s"']/.test(p) ? p : p.endsWith('\\') && !p.includes("'") ? `'${p}'` : `"${p.replaceAll('"', '\\"')}"`).join(' ');
+})();
+"####),
+        _ => .None,
+    }
+}

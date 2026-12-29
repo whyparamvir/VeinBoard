@@ -1,0 +1,75 @@
+/// Starts a program that keeps running on its own, and stops one again. Kept apart from `run`, which
+/// waits for an answer.
+namespace veinboard.run
+
+/// Starts `argv` in the background and returns its process id. `extra` is `KEY=VALUE` for its
+/// environment, which is where a key may go: arguments can be seen by other programs.
+pub fn start(argv: Vec<str>, extra: Vec<str>) -> u64 needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let cmd = std.sys.argv_command(argv)
+    cmd.stderr = std.sys.Stream.Null
+    if extra.len() > 0 {
+        let all: Vec<str> = []
+        for kv in std.sys.Env.vars() { all.push("${kv.0}=${kv.1}") }
+        for e in extra { all.push(e.clone()) }
+        cmd.env = .Some(all)
+    }
+    let how = std.sys.SpawnOptions { stdin: std.sys.StdinMode.Null, stdout: std.sys.Stream.Null, stderr: std.sys.Stream.Null, own_group: true, reset_sigpipe: true, detached: true }
+    let child = std.sys.spawn_io(cmd, how)?
+    let pid = std.sys.IoChild.pid(child).to_u64()
+    let gone = std.sys.IoChild.detach(move child)
+    match move gone {
+        .Ok(_) => pid,
+        .Err(e) => {
+            let std.sys.IoDetachError { child: left, .. } = move e
+            std.sys.IoChild.abort(move left)
+            fail std.sys.io(std.sys.IoKind.Denied, argv[0])
+        },
+    }
+}
+
+/// Stops a program started with `start`, and everything it started. `program` is the file it was
+/// started from: a saved process id may since have gone to someone else's program.
+pub fn stop(pid: u64, program: str) needs { std.sys.Process, std.sys.Env } {
+    if pid == 0 { return }
+    if std.os.target() is .Windows {
+        let _ = quiet(["taskkill", "/FI", "PID eq $pid", "/FI", "IMAGENAME eq ${leaf(program)}", "/T", "/F"])
+    } else if alive(pid, program) {
+        let _ = quiet(["kill", "-TERM", "--", "-$pid"])
+    }
+}
+
+/// Whether a program started from `program` still runs as `pid`. When there is no way to tell, it
+/// counts as running. Takes up to half a second on Windows.
+pub fn alive(pid: u64, program: str) -> bool needs { std.sys.Process, std.sys.Env } {
+    if std.os.target() is .Windows {
+        let .Some(out) = quiet(["tasklist", "/FI", "PID eq $pid", "/FI", "IMAGENAME eq ${leaf(program)}", "/NH", "/FO", "CSV"]) else { return true }
+        return out.contains("\"$pid\"")
+    }
+    let .Some(out) = quiet(["ps", "-o", "comm=", "-p", "$pid"]) else { return true }
+    // Linux shortens the name to 15 letters.
+    let name = leaf(out.trim())
+    !name.is_empty() && leaf(program).starts_with(name)
+}
+
+/// The last part of a path, whichever way its slashes lean.
+priv fn leaf(path: str) -> str {
+    let bytes = std.bytes.of_str(path)
+    let from = bytes.len()
+    while from > 0 && bytes[from - 1] != '/' && bytes[from - 1] != '\\' { from -= 1 }
+    path[from..].clone()
+}
+
+/// What a small system tool printed, or `.None` when it couldn't be run.
+priv fn quiet(argv: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.argv_command(argv)
+    cmd.stderr = std.sys.Stream.Null
+    cmd.timeout_ns = 10_000_000_000
+    match (try std.sys.run_bytes(cmd, 65536)) {
+        .Ok(done) => .Some(std.text.from_utf8_lossy(done.stdout)),
+        .Err(_) => .None,
+    }
+}
+
+test "a path's last part" {
+    assert leaf("C:\\a b\\veinboard.exe") == "veinboard.exe" && leaf("/usr/bin/veinboard") == "veinboard" && leaf("x") == "x"
+}

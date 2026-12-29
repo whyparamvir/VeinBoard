@@ -1,0 +1,465 @@
+/// Finds names and symbols from the program in the text people read.
+namespace veinboard.check
+
+/// Marks that mean something in code and nothing in a sentence.
+const SYMBOLS: [str; 17] = ["`", "()", "{}", "::", "->", "=>", "??", "==", "!=", "<=", ">=", "&&", "||", "+=", "-=", "$${", "</"]
+/// Shortened words that only programmers use. They count when the code uses them too.
+const SHORTHAND: [str; 28] = ["fn", "impl", "struct", "enum", "bool", "str", "vec", "buf", "ptr", "ctx", "cfg", "idx", "tmp", "kv", "len", "args", "argv", "stdin", "stdout", "stderr", "println", "eprintln", "int", "uint", "utf8", "async", "mut", "const"]
+const NUMBER_TYPES: [str; 11] = ["i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f16", "f32", "f64"]
+/// Names people know, which happen to be written like type names.
+const BRANDS: [str; 24] = ["GitHub", "GitLab", "YouTube", "JavaScript", "TypeScript", "OpenAI", "ChatGPT", "PayPal", "LinkedIn", "WhatsApp", "PostgreSQL", "MySQL", "SQLite", "MongoDB", "WordPress", "PowerPoint", "PowerShell", "OneDrive", "iPhone", "iPad", "macOS", "iOS", "WiFi", "LaTeX"]
+const FILE_ENDINGS: [str; 26] = ["csv", "tsv", "txt", "json", "toml", "yaml", "yml", "xml", "html", "css", "js", "md", "pdf", "png", "jpg", "jpeg", "gif", "svg", "zip", "gz", "log", "db", "ini", "env", "exe", "blood"]
+
+/// What the program's own words are.
+priv struct Vocabulary {
+    /// Every identifier in the code, and every part of a dotted function id.
+    names: Set<str>
+    /// Names of failures, which can look like ordinary capitalised words.
+    errors: Set<str>
+    /// Names of functions, without what they belong to.
+    funcs: Set<str>
+    facts: Set<str>
+    /// Everything inside quotes in the code. A person using the program may see it, so it isn't code.
+    shown: str
+    /// The code holds a loop with no stated end.
+    endless: bool
+    loops: bool
+}
+
+priv fn vocabulary(part: veinboard.Part) -> Vocabulary {
+    let v = Vocabulary { names: Set.new(), errors: Set.new(), funcs: Set.new(), facts: Set.new(), shown: "", endless: false, loops: false }
+    for f in part.funcs {
+        read_code(std.text.join(f.source, "\n"), mut v)
+        read_code(f.signature, mut v)
+        add_id(f, mut v)
+    }
+    let endless = v.endless
+    let loops = v.loops
+    for f in part.helpers {
+        read_code(f.signature, mut v)
+        add_id(f, mut v)
+    }
+    v.endless = endless
+    v.loops = loops
+    for fact in part.facts {
+        let _ = v.facts.insert(fact.id.clone())
+        read_fact(fact.text, mut v)
+    }
+    v
+}
+
+priv fn add_id(f: veinboard.Func, mut v: Vocabulary) {
+    for piece in f.id.split(".") {
+        if is_name(piece) { let _ = v.names.insert(piece.clone()) }
+    }
+    let _ = v.names.insert(f.name.clone())
+    let _ = v.funcs.insert(f.name.clone())
+}
+
+/// Facts name failures the code may not spell out, such as "split_once can fail with NotFound".
+/// What they quote is text the program shows, so it is left out.
+priv fn read_fact(fact: str, mut v: Vocabulary) {
+    let pieces = fact.split("\"")
+    let text = std.text.join([pieces[i].clone() for i in 0..pieces.len() if i % 2 == 0], " ")
+    let start = true
+    for word in words_of(text) {
+        for piece in word.text.split(".") {
+            if !is_name(piece) { continue }
+            if piece.contains("_") || has_hump(piece) { let _ = v.names.insert(piece.clone()) }
+            if !start && is_upper(piece.byte(0)) && !is_capitals(piece) {
+                let _ = v.names.insert(piece.clone())
+                let _ = v.errors.insert(piece.clone())
+            }
+        }
+        start = false
+    }
+}
+
+/// Adds the identifiers and the quoted text of some Blood code.
+priv fn read_code(code: str, mut v: Vocabulary) {
+    let n = code.len()
+    let i: u64 = 0
+    let before = ""
+    let in_fails = false
+    while i < n {
+        let c = code.byte(i)
+        if c == '/' && i + 1 < n && code.byte(i + 1) == '/' {
+            while i < n && code.byte(i) != '\n' { i += 1 }
+        } else if c == '"' {
+            i = read_quoted(code, i, mut v)
+        } else if c == '\'' {
+            i = skip_letter(code, i)
+        } else if c == 'r' && i + 1 < n && raw_opens(code, i + 1) {
+            i = read_raw(code, i + 1, mut v)
+        } else if is_letter(c) {
+            let start = i
+            while i < n && is_word_byte(code.byte(i)) { i += 1 }
+            let word = code[start..i].clone()
+            if in_fails || before == "fail" { note_error(word, mut v) }
+            if word == "loop" || (word == "true" && before == "while") { v.endless = true }
+            if word == "loop" || word == "while" || word == "for" || word == "for_each" { v.loops = true }
+            let _ = v.names.insert(word.clone())
+            // A setting's name may be kept in a constant that is spelled the same.
+            if is_capitals(word) && code[..start].ends_with("var(") {
+                v.shown.push(word)
+                v.shown.push("\n")
+            }
+            before = move word
+        } else {
+            if c == '{' && before == "fails" { in_fails = true }
+            if c == '}' { in_fails = false }
+            // A dot keeps `fail .BadInput` and `fail app.BadInput` together.
+            if c != ' ' && c != '.' && c != '\n' { before = "" }
+            i += 1
+            // Digits belong to a number, not to a name that follows it.
+            if std.text.is_ascii_digit(c) {
+                while i < n && is_word_byte(code.byte(i)) { i += 1 }
+            }
+        }
+    }
+}
+
+priv fn note_error(word: str, mut v: Vocabulary) {
+    if is_upper(word.byte(0)) && !is_capitals(word) { let _ = v.errors.insert(word.clone()) }
+}
+
+/// Reads the quoted text at `at` and returns where it ends. `$name` and `${..}` inside are code.
+priv fn read_quoted(code: str, at: u64, mut v: Vocabulary) -> u64 {
+    let n = code.len()
+    let block = code[at..].starts_with("\"\"\"")
+    let i = if block { at + 3 } else { at + 1 }
+    let from = i
+    while i < n {
+        let c = code.byte(i)
+        if c == '"' && (!block || code[i..].starts_with("\"\"\"")) {
+            v.shown.push(code[from..i])
+            v.shown.push("\n")
+            return if block { i + 3 } else { i + 1 }
+        }
+        if c == '\\' && !block {
+            // An escape such as \n separates words, so it must not join them.
+            v.shown.push(code[from..i])
+            v.shown.push(" ")
+            i = next_char(code, i + 1)
+            from = i
+        } else if c == '$' && i + 1 < n && code.byte(i + 1) == '$' {
+            i += 2
+        } else if c == '$' && i + 1 < n && (code.byte(i + 1) == '{' || is_letter(code.byte(i + 1))) {
+            v.shown.push(code[from..i])
+            v.shown.push("\n")
+            let start = if code.byte(i + 1) == '{' { i + 2 } else { i + 1 }
+            i = if code.byte(i + 1) == '{' { closing(code, start) } else { word_end(code, start) }
+            read_code(code[start..i], mut v)
+            if i < n && code.byte(i) == '}' { i += 1 }
+            from = i
+        } else {
+            i = next_char(code, i)
+        }
+    }
+    v.shown.push(code[from..n])
+    n
+}
+
+priv fn raw_opens(code: str, at: u64) -> bool {
+    let i = at
+    while i < code.len() && code.byte(i) == '#' { i += 1 }
+    i < code.len() && code.byte(i) == '"'
+}
+
+priv fn read_raw(code: str, at: u64, mut v: Vocabulary) -> u64 {
+    let i = at
+    let end = "\""
+    while code.byte(i) == '#' {
+        end.push("#")
+        i += 1
+    }
+    let stop = code.find_from(end, i + 1) ?? code.len()
+    v.shown.push(code[i + 1..stop])
+    v.shown.push("\n")
+    std.num.min(stop + end.len(), code.len())
+}
+
+/// Past a letter in single quotes, such as '"'.
+priv fn skip_letter(code: str, at: u64) -> u64 {
+    let escaped = at + 1 < code.len() && code.byte(at + 1) == '\\'
+    let from = if escaped { at + 3 } else { at + 2 }
+    if from >= code.len() { return code.len() }
+    let end = code.find_from("'", next_char(code, from - 1)) ?? return at + 1
+    if end - at > 8 { at + 1 } else { end + 1 }
+}
+
+/// The `}` that ends an expression inside quotes.
+priv fn closing(code: str, start: u64) -> u64 {
+    let depth: u64 = 0
+    for i in start..code.len() {
+        let c = code.byte(i)
+        if c == '{' { depth += 1 }
+        if c == '}' {
+            if depth == 0 { return i }
+            depth -= 1
+        }
+    }
+    code.len()
+}
+
+priv fn word_end(code: str, start: u64) -> u64 {
+    let i = start
+    while i < code.len() && is_word_byte(code.byte(i)) { i += 1 }
+    i
+}
+
+priv fn next_char(code: str, at: u64) -> u64 {
+    let i = at + 1
+    while i < code.len() && !code.is_char_boundary(i) { i += 1 }
+    std.num.min(i, code.len())
+}
+
+/// One word of a sentence. Dots stay inside it, so "std.sys.Fs" and "scores.csv" are one word.
+priv struct Word { text: str, at: u64, end: u64 }
+
+priv fn words_of(text: str) -> Vec<Word> {
+    let out: Vec<Word> = []
+    let i: u64 = 0
+    while i < text.len() {
+        if !is_word_byte(text.byte(i)) {
+            i += 1
+            continue
+        }
+        let at = i
+        while i < text.len() && (is_word_byte(text.byte(i)) || text.byte(i) == '.') { i += 1 }
+        let end = i
+        while text.byte(end - 1) == '.' { end -= 1 }
+        out.push(Word { text: text[at..end].clone(), at, end })
+    }
+    out
+}
+
+priv fn wording(chart: veinboard.Chart, words: Vocabulary) -> Vec<veinboard.Issue> {
+    let found: Vec<str> = []
+    look("the title", chart.title, words, mut found)
+    look("the gist", chart.gist, words, mut found)
+    for i in 0..chart.steps.len() {
+        let step = chart.steps[i]
+        let name = step_name(chart, i)
+        look("the title of $name", step.title, words, mut found)
+        look("the detail of $name", step.detail, words, mut found)
+        look("the label of $name", step.label, words, mut found)
+        for note in step.notes { look("a note in $name", note.text, words, mut found) }
+        for line in step.explain { look("the explain text of $name", line, words, mut found) }
+    }
+    if found.is_empty() { return [] }
+    let where_ = if found.len() == 1 { "one place" } else { "${found.len()} places" }
+    [issue("code", "Some of the wording comes from the code in $where_, so it may be hard to follow.", "People who can't read code see this text. Say the same thing in everyday words:${std.text.join(found, "")}")]
+}
+
+priv fn look(place: str, text: str, words: Vocabulary, mut found: Vec<str>) {
+    let bits = code_in(text, words)
+    if !bits.is_empty() { found.push("\n$place uses ${std.text.join(bits, ", ")}: \"$text\"") }
+}
+
+/// The bits of `text` that come from the code, each once.
+priv fn code_in(text: str, v: Vocabulary) -> Vec<str> {
+    let out: Vec<str> = []
+    let said = without_shown(text, v)
+    if has_mark(said) {
+        for s in SYMBOLS {
+            if said.contains(s) { out.push(s.clone()) }
+        }
+    }
+    let list = words_of(said)
+    for i in 0..list.len() {
+        let w = list[i]
+        let next: u8 = if w.end < said.len() { said.byte(w.end) } else { ' ' }
+        let bit = if is_code(w, said, v) || used_as_code(w, next, said, v) {
+            w.text.clone()
+        } else if (std.text.eq_ignore_ascii_case(w.text, "line") || std.text.eq_ignore_ascii_case(w.text, "lines")) && names_line(said, w.end) {
+            "a line number"
+        } else {
+            continue
+        }
+        if !out.contains(bit) { out.push(move bit) }
+    }
+    out
+}
+
+/// Whether `text` holds a character that every entry of `SYMBOLS` has one of.
+priv fn has_mark(text: str) -> bool {
+    for i in 0..text.len() {
+        match text.byte(i) {
+            '`' | '(' | '{' | ':' | '=' | '?' | '>' | '&' | '|' | '<' => return true,
+            _ => {},
+        }
+    }
+    false
+}
+
+/// `text` without quotations that the program itself shows, such as “name -> total”.
+priv fn without_shown(text: str, v: Vocabulary) -> str {
+    let out = text.clone()
+    for pair in [("“", "”"), ("\"", "\"")] {
+        let from: u64 = 0
+        while true {
+            let open = out.find_from(pair.0, from) ?? break
+            let start = open + pair.0.len()
+            let close = out.find_from(pair.1, start) ?? break
+            let inner = out[start..close]
+            if !inner.trim().is_empty() && v.shown.contains(inner) {
+                out = "${out[..start]}${out[close..]}"
+                from = start + pair.1.len()
+            } else {
+                from = close + pair.1.len()
+            }
+        }
+    }
+    out
+}
+
+/// Whether a word is a name from the program that no one would use in a sentence.
+priv fn is_code(w: Word, text: str, v: Vocabulary) -> bool {
+    let t = w.text
+    if is_plain(t) && !(w.at > 0 && text.byte(w.at - 1) == '.') {
+        // Most words end here: small letters only, so just the shorthand list can tell.
+        return v.names.contains(t) && one_of(t, SHORTHAND) && !v.shown.contains(t)
+    }
+    if v.shown.contains(t) { return false }
+    if v.facts.contains(t) { return true }
+    if t.contains(".") { return is_dotted_name(t, v) }
+    let name = known_as(t, v)
+    if is_upper(t.byte(0)) && w.at > 0 && text.byte(w.at - 1) == '.' && !(w.at > 1 && text.byte(w.at - 2) == '.') && !name.is_empty() && (w.at == 1 || text.byte(w.at - 2) == ' ') {
+        return true
+    }
+    if v.errors.contains(t) && !starts_sentence(text, w.at, w.end) && !is_headline(text) { return true }
+    if name.is_empty() { return false }
+    if name.contains("_") { return true }
+    if has_hump(name) { return !one_of(name, BRANDS) }
+    one_of(name, SHORTHAND) || one_of(name, NUMBER_TYPES)
+}
+
+priv fn is_plain(t: str) -> bool {
+    for i in 0..t.len() {
+        if !std.text.is_ascii_lower(t.byte(i)) { return false }
+    }
+    true
+}
+
+/// The identifier a word stands for, allowing a capital at the start of a sentence and a plural.
+priv fn known_as(t: str, v: Vocabulary) -> str {
+    if v.names.contains(t) { return t.clone() }
+    let first = t[..1].clone()
+    let low = "${std.text.ascii_lower_str(first)}${t[1..]}"
+    if v.names.contains(low) { return low }
+    if t.len() > 3 && t.ends_with("s") {
+        let one = t[..t.len() - 1]
+        if v.names.contains(one) { return one }
+    }
+    ""
+}
+
+/// "std.sys.Fs" and "kv.after", but not "scores.csv", "e.g" or "1.5".
+priv fn is_dotted_name(t: str, v: Vocabulary) -> bool {
+    let pieces = t.split(".")
+    let long = false
+    for p in pieces {
+        if !v.names.contains(p) && !(p.is_empty() || std.text.is_ascii_digit(p.byte(0))) { return false }
+        if p.is_empty() || std.text.is_ascii_digit(p.byte(0)) { return known_range(pieces) }
+        if p.len() > 1 { long = true }
+    }
+    long && !(pieces.len() == 2 && one_of(pieces[1], FILE_ENDINGS))
+}
+
+/// "0..3", which `split` gives as "0", "" and "3".
+priv fn known_range(pieces: Vec<str>) -> bool {
+    pieces.len() == 3 && pieces[1].is_empty()
+}
+
+/// Whether what follows a word makes it code: "read(", "names[" or "main:12".
+priv fn used_as_code(w: Word, next: u8, text: str, v: Vocabulary) -> bool {
+    if !v.names.contains(w.text) { return false }
+    if next == '[' { return true }
+    if next == ':' { return v.funcs.contains(w.text) && w.end + 1 < text.len() && std.text.is_ascii_digit(text.byte(w.end + 1)) }
+    if next != '(' { return false }
+    // "file(s)" and "score(if any)" are ordinary writing. A call holds only other names and numbers.
+    let close = text.find_from(")", w.end) ?? text.len()
+    let held = words_of(text[w.end + 1..close])
+    for h in held {
+        if h.text.len() > 0 && std.text.is_ascii_digit(h.text.byte(0)) { continue }
+        for piece in h.text.split(".") {
+            if !v.names.contains(piece) { return false }
+        }
+    }
+    !held.is_empty() && !one_of(held[0].text, ["s", "es", "if", "for", "in", "or", "and"])
+}
+
+/// "line 12", "lines 3-5", "line number 7". The first line of a file is worth mentioning, so 1 is
+/// fine.
+priv fn names_line(text: str, at: u64) -> bool {
+    let rest = text[at..].trim_start()
+    for skip in ["number", "no.", "#"] {
+        if rest.starts_with(skip) { rest = rest[skip.len()..].trim_start() }
+    }
+    let end: u64 = 0
+    while end < rest.len() && std.text.is_ascii_digit(rest.byte(end)) { end += 1 }
+    end > 0 && rest[..end] != "1"
+}
+
+/// Whether the word at `at` has its capital because a sentence starts there. After a colon it
+/// does only when more words follow: "Note: Overflow is rare", but not "stops: Overflow".
+priv fn starts_sentence(text: str, at: u64, end: u64) -> bool {
+    let i = at
+    while i > 0 {
+        let c = text.byte(i - 1)
+        if c == '.' || c == '!' || c == '?' { return true }
+        if c == ':' { return !words_of(text[end..]).is_empty() }
+        if is_word_byte(c) || c == ',' || c == ';' { return false }
+        i -= 1
+    }
+    true
+}
+
+/// Whether Every Longer Word Has a Capital, so a capital says nothing about any one of them.
+priv fn is_headline(text: str) -> bool {
+    let n: u64 = 0
+    for w in words_of(text) {
+        if w.text.len() < 4 { continue }
+        if !is_upper(w.text.byte(0)) { return false }
+        n += 1
+    }
+    n >= 3
+}
+
+/// Whether some line calls `name`, rather than a longer name that ends the same way.
+priv fn calls(line: str, name: str) -> bool {
+    let call = "$name("
+    let from: u64 = 0
+    while from < line.len() {
+        let at = line.find_from(call, from) ?? return false
+        if at == 0 || !is_word_byte(line.byte(at - 1)) { return true }
+        from = at + call.len()
+    }
+    false
+}
+
+priv fn is_letter(c: u8) -> bool { std.text.is_ascii_alpha(c) || c == '_' }
+
+priv fn is_word_byte(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '_' }
+
+priv fn is_upper(c: u8) -> bool { std.text.is_ascii_upper(c) }
+
+priv fn is_name(s: str) -> bool { !s.is_empty() && is_letter(s.byte(0)) }
+
+/// SCORES or MAX_ITEMS.
+priv fn is_capitals(s: str) -> bool {
+    for i in 0..s.len() {
+        if std.text.is_ascii_lower(s.byte(i)) { return false }
+    }
+    true
+}
+
+/// A capital after the start with a small letter somewhere: NotFound, readText, IOError.
+priv fn has_hump(s: str) -> bool {
+    if is_capitals(s) { return false }
+    for i in 1..s.len() {
+        if is_upper(s.byte(i)) { return true }
+    }
+    false
+}

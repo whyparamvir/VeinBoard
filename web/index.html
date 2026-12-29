@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VeinBoard</title>
+<link rel="stylesheet" href="base.css"><link rel="stylesheet" href="board.css"><link rel="stylesheet" href="panel.css">
+</head>
+<body>
+<header id="top"><svg viewBox="0 0 26 38" aria-hidden="true"><path fill="currentColor" d="M13 0 24 18a13 13 0 1 1-22 0Z"/></svg><h1>VeinBoard</h1><span id="project"></span><button id="ai-button" type="button">Choose your AI</button></header>
+<svg id="drips" preserveAspectRatio="none" aria-hidden="true"><path fill="#dc1f3a"/></svg>
+<div id="notices" role="status"></div>
+<main id="board-screen">
+  <section id="chart" aria-label="Flowchart"></section>
+  <aside id="panel" aria-label="What happens here"></aside>
+</main>
+<main id="screen" hidden></main>
+<script src="mock.js"></script><script src="api.js"></script><script src="voice.js"></script><script src="feedback.js"></script><script src="agent.js"></script><script src="connect.js"></script><script src="board.js"></script>
+</body>
+</html>

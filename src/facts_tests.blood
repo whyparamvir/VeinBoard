@@ -1,0 +1,444 @@
+namespace veinboard.facts
+
+/// A function as `scan` would find it: `text` is its code, starting at `line`.
+priv fn code(id: str, line: u64, text: str) -> veinboard.Func {
+    let source = text.split("\n")
+    let read = read_code(source, line)
+    let from: u64 = 0
+    while at(read, from) != "fn" && at(read, from) != "test" { from += 1 }
+    veinboard.Func { id: id.clone(), name: leaf_of(id), file: "main.blood", line, end_line: line + source.len() - 1, doc: "", signature: shown(read, from, before(read.open), 9999), source, is_test: at(read, from) == "test" }
+}
+
+priv fn project(entry: str, funcs: Vec<veinboard.Func>) -> veinboard.Project {
+    veinboard.Project { name: "p", files: ["main.blood"], funcs: funcs.clone(), problems: [], entry: entry.clone() }
+}
+
+/// samples/top3/main.blood
+priv fn sample() -> veinboard.Project {
+    project("top3.main", [
+        code("top3.totals", 7, r##"pub fn totals(text: str) -> Map<str, i64> fails { std.Malformed, std.Overflow, std.NotFound } {
+    let m = Map.new()
+    for line in text.lines() {
+        let l = line.trim()
+        if !l.is_empty() {
+            let kv = l.split_once(",")?
+            let score = std.num.parse_i64(kv.after.trim())?
+            let name = kv.before.trim()
+            let old = m.lookup(name) ?? 0
+            m.insert(name, old + score)
+        }
+    }
+    m
+}"##),
+        code("top3.ranked", 22, r##"pub fn ranked(m: Map<str, i64>) -> Vec<Entry> {
+    let v: Vec<Entry> = []
+    m.for_each { name, total => v.push(Entry { name: name.clone(), total }) }
+    v.sort_by { a, b =>
+        match b.total.cmp(a.total) {
+            .Equal => a.name.cmp(b.name),
+            o => o,
+        }
+    }
+    v
+}"##),
+        code("top3.report", 34, r##"pub fn report(v: Vec<Entry>, n: u64) -> str {
+    let out = ""
+    for i in 0..std.num.min(v.len(), n) {
+        out.push("${v[i].name} ${v[i].total}\n")
+    }
+    out
+}"##),
+        code("top3.top3", 42, r##"pub fn top3(text: str) -> str fails { std.Malformed, std.Overflow, std.NotFound } {
+    report(ranked(totals(text)?), 3)
+}"##),
+        code("top3.main", 46, r##"pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let path = std.sys.Env.var("SCORES") ?? "scores.csv"
+    try {
+        let text = std.sys.Fs.read_text(path)?
+        std.sys.Stdio.write_out(top3(text)?)?
+        0
+    } catch {
+        std.sys.IoError { path: p, .. } => {
+            std.sys.Stdio.eprintln("I/O error: $p")
+            1
+        },
+        std.Malformed { .. } => 2,
+        std.Overflow {} => 2,
+        std.NotFound {} => 2,
+    }
+}"##),
+        code("top3.top3 sums and sorts", 63, r##"test "top3 sums and sorts" {
+    assert top3("ann,5\nbob,3\nann,4\ncy,10\ndee,1\n")? == "cy 10\nann 9\nbob 3\n"
+}"##),
+    ])
+}
+
+priv fn shop() -> veinboard.Project {
+    project("shop.main", [
+        code("shop.Line.total", 6, r##"pub fn Line.total(l: Line) -> u64 { l.qty * 3 }"##),
+        code("shop.parse", 8, r##"pub fn parse(s: str) -> u64 fails { Empty, std.Malformed, std.Overflow } {
+    // Is this a comment? fail nothing()?
+    if s.is_empty() { fail Empty { at: 0 } }
+    let hint = "what? [x] + 1 // not a comment"
+    let c: u8 = '?'
+    if s.byte(0) == c || hint.len() == 0 { return 0 }
+    std.num.parse_u64(s)?
+}"##),
+        code("shop.nested", 17, r##"pub fn nested(s: str) -> u64 fails { std.Overflow } {
+    let a = try {
+        let b = try { parse(s)? } catch { Empty { .. } => 7, _ => ? }
+        b + 1
+    } catch {
+        std.Malformed { .. } if s.len() > 3 => 5,
+        std.Malformed { .. } => {
+            let n = s.len()
+            n
+        },
+        _ => ?
+    }
+    a
+}"##),
+        code("shop.fallback", 32, r##"pub fn fallback(xs: Vec<u64>, s: str) -> u64 {
+    let first = xs.get(0) ?? 9
+    let second = parse(s) ?? 0
+    let third = parse(s) catch {
+        Empty { at } => at,
+        std.Malformed { .. } | std.Overflow {} => 0,
+    }
+    first + second * 2 + third
+}"##),
+        code("shop.walk", 42, r##"pub fn walk(xs: Vec<str>) -> u64 fails { Empty, std.Malformed, std.Overflow } {
+    let sum: u64 = 0
+    xs.for_each { x =>
+        sum += parse(x)?
+    }
+    let more = xs.map { x => x.len() }
+    sum + more.len()
+}"##),
+        code("shop.first_of", 51, r##"pub fn first_of(xs: Vec<u64>) -> Option<u64> {
+    let a = xs.get_cloned(0)?
+    .Some(a / 2 + a % 10)
+}"##),
+        code("shop.count_down", 56, r##"pub fn count_down(n: u64) -> u64 {
+    if n == 0 { 0 } else { count_down(n - 1) }
+}"##),
+        code("shop.ship", 60, r##"pub fn ship(o: u64) -> str fails { Order } {
+    if o == 0 {
+        fail .Lost
+    } else if o > 5 {
+        fail Order.Late(o)
+    } else {
+        let l = Line { sku: "a", qty: o }
+        "total ${l.total()} ${"why?"} ${o / 0x10}"
+    }
+}"##),
+        code("shop.keeps", 71, r##"pub fn keeps(s: str) -> bool {
+    let r: Option<u64> = try parse(s)
+    let q: Option<u64> = try { parse(s)? }
+    r.is_some() && q.is_some()
+}"##),
+        code("shop.mean", 77, r##"pub fn mean(a: f64, b: f64, n: u64, d: u64) -> f64 {
+    assert n > 0
+    let half = (a + b) / 2.0
+    let q = n / d - 1
+    let t = r"raw ? \" == """
+        block ? ${n * d} text
+        more
+        """
+    if t { half } else { q.to_f64() }
+}"##),
+        code("shop.main", 88, r##"pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let args = std.os.args()
+    let out = ship(args.len()) catch {
+        Order.Late(n) => { std.sys.Stdio.eprintln("late $n"); return 3 },
+        Order.Lost => return 4,
+    }
+    let _ = std.sys.Clock.now()
+    try {
+        std.sys.write_text(
+            "out.txt",
+            out,
+        )?
+        std.sys.Fs.write("b.bin", std.bytes.of_str(out))?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("no: $e")
+        }
+    }
+    0
+}"##),
+    ])
+}
+
+/// The facts of a part, one per line: "12 stops must | text".
+priv fn told(p: veinboard.Project, id: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if part(p, id) is .Some(x) {
+        for f in x.facts { out.push("${f.line} ${f.kind}${if f.must { " must" } else { "" }} | ${f.text}") }
+    }
+    out
+}
+
+priv fn lines_covered(p: veinboard.Project, id: str) -> str {
+    let out: Vec<str> = []
+    if part(p, id) is .Some(x) { for c in x.covers { out.push(leaf_of(c.replace(":", "."))) } }
+    std.text.join(out, " ")
+}
+
+priv fn ids(funcs: Vec<veinboard.Func>) -> str {
+    let out: Vec<str> = []
+    for f in funcs { out.push(f.id.clone()) }
+    std.text.join(out, " ")
+}
+
+/// Facts of one function on its own.
+priv fn told_of(text: str) -> Vec<str> { told(project("", [code("app.f", 1, text)]), "app.f") }
+
+test "totals covers the lines that do something" {
+    let .Some(x) = part(sample(), "top3.totals") else { fail std.NotFound {} }
+    let want: Vec<str> = []
+    for n in [8u64, 9, 10, 11, 12, 13, 14, 15, 16, 19] { want.push("top3.totals:$n") }
+    assert x.covers == want
+    assert ids(x.funcs) == "top3.totals" && x.helpers.len() == 0
+}
+
+test "totals has two failures and a possible crash" {
+    let .Some(x) = part(sample(), "top3.totals") else { fail std.NotFound {} }
+    assert x.facts.len() == 3
+    assert x.facts[0] == veinboard.Fact { id: "f1", kind: "stops", func: "top3.totals", line: 12, text: "line 12: l.split_once can fail with NotFound; it leaves the function", must: true }
+    assert x.facts[1] == veinboard.Fact { id: "f2", kind: "stops", func: "top3.totals", line: 13, text: "line 13: std.num.parse_i64 can fail with Malformed or Overflow; it leaves the function", must: true }
+    assert x.facts[2] == veinboard.Fact { id: "f3", kind: "crash", func: "top3.totals", line: 16, text: "line 16: old + score can get too big, which crashes the program", must: false }
+}
+
+test "main reads a setting and a file, and handles what fails" {
+    let f = told(sample(), "top3.main")
+    assert f.len() == 7
+    assert f[0] == "47 uses must | line 47: reads the environment setting \"SCORES\" (std.sys.Env.var)"
+    assert f[1] == "49 uses must | line 49: reads the file named in path (std.sys.Fs.read_text)"
+    assert f[2] == "49 caught must | line 49: std.sys.Fs.read_text can fail with IoError or Malformed; IoError is caught at line 53, which prints a message and gives back 1; Malformed is caught at line 57, which gives back 2 without showing a message"
+    assert f[3].starts_with("50 caught must | line 50: top3.top3 can fail with Malformed, Overflow or NotFound; Malformed is caught at line 57, which gives back 2 without showing a message;")
+    assert f[4] == "50 sends must | line 50: writes top3(text)? to the screen (std.sys.Stdio.write_out)"
+    assert f[5] == "50 caught must | line 50: std.sys.Stdio.write_out can fail with IoError; caught at line 53, which prints a message and gives back 1"
+    assert f[6] == "54 sends must | line 54: writes \"I/O error: $$p\" to the error output (std.sys.Stdio.eprintln)"
+    assert lines_covered(sample(), "top3.main") == "47 48 49 50 51 53 54 55 57 58 59"
+}
+
+test "whole reaches every function in order, and no tests" {
+    let .Some(x) = part(sample(), "whole") else { fail std.NotFound {} }
+    assert ids(x.funcs) == "top3.main top3.top3 top3.totals top3.ranked top3.report"
+    assert x.helpers.len() == 0 && x.facts.len() == 12
+    for i in 0..x.facts.len() { assert x.facts[i].id == "f${i + 1}" }
+    assert part(sample(), "nothing.here") is .None
+}
+
+test "one function has the functions it calls as helpers, without their code" {
+    let .Some(x) = part(sample(), "top3.top3") else { fail std.NotFound {} }
+    assert ids(x.helpers) == "top3.totals top3.ranked top3.report"
+    for h in x.helpers { assert h.source.len() == 0 && h.signature.starts_with("fn ") }
+    let .Some(t) = part(sample(), "top3.top3 sums and sorts") else { fail std.NotFound {} }
+    assert ids(t.helpers) == "top3.top3"
+    assert t.facts.len() == 1 && t.facts[0].text.ends_with("it makes the test fail")
+}
+
+test "a library uses its public functions and what they reach" {
+    let p = project("", [
+        code("lib.open", 1, "pub fn open() -> u64 { hidden() }"),
+        code("lib.hidden", 2, "priv fn hidden() -> u64 { 1 }"),
+        code("lib.unused", 3, "priv fn unused() -> u64 { 2 }"),
+    ])
+    let .Some(x) = part(p, "whole") else { fail std.NotFound {} }
+    assert ids(x.funcs) == "lib.open lib.hidden"
+    assert part(project("", []), "whole") is .None
+}
+
+test "whole stays under 60,000 bytes and lists the rest as helpers" {
+    let long = "    let a = \""
+    for i in 0..3_000 { long.push("0123456789") }
+    long.push("\"")
+    let p = project("app.main", [
+        code("app.main", 1, "fn main() {\n    one()\n    two()\n    three()\n}"),
+        code("app.one", 10, "fn one() {\n$long\n}"),
+        code("app.two", 20, "fn two() {\n$long\n}"),
+        code("app.three", 30, "fn three() {\n    main()\n}"),
+    ])
+    let .Some(x) = part(p, "whole") else { fail std.NotFound {} }
+    assert ids(x.funcs) == "app.main app.one app.three" && ids(x.helpers) == "app.two"
+    assert x.helpers[0].source.len() == 0
+}
+
+test "nested try: each failure goes to the handler that takes it" {
+    let f = told(shop(), "shop.nested")
+    assert f[0] == "19 stops must | line 19: shop.parse can fail with Empty, Malformed or Overflow; Empty is caught at line 19, which gives back 7 without showing a message; Malformed is caught at line 22 when its condition holds, which gives back 5 without showing a message; caught at line 23, which runs more code (line 24) and gives back n without showing a message; Overflow leaves the function"
+    assert f[1].starts_with("19 stops must | line 19: any failure not named before it is passed on; it is caught here by Malformed (on a condition) at line 22")
+    assert f[3] == "27 stops must | line 27: any failure not named before it is passed on; it leaves the function"
+}
+
+test "a default needs no fact, and a catch without ? is one" {
+    let f = told(shop(), "shop.fallback")
+    assert f.len() == 2
+    assert f[0].starts_with("35 caught must | line 35: shop.parse can fail with Empty, Malformed or Overflow; Empty is caught at line 36, which gives back at")
+    assert f[1].starts_with("39 crash | ")
+}
+
+test "a failure in a closure leaves the function, or reaches the catch around it" {
+    let f = told(shop(), "shop.walk")
+    assert f[1] == "45 stops must | line 45: shop.parse can fail with Empty, Malformed or Overflow; it leaves the function"
+    assert lines_covered(shop(), "shop.walk") == "43 44 45 47 48"
+    let g = told_of("fn f(xs: Vec<str>) {\n    xs.for_each { x =>\n        save(x)?\n    } catch {\n        Full {} => (),\n    }\n}")
+    assert g.len() == 2 && g[0] == "3 caught must | line 3: save can fail; it is caught here by Full at line 5, which does nothing about it and shows no message"
+}
+
+test "question marks in text, comments and types are not failures" {
+    let f = told(shop(), "shop.parse")
+    assert f.len() == 2
+    assert f[0] == "10 stops must | line 10: raises Empty; it leaves the function"
+    assert f[1].starts_with("14 stops must | line 14: std.num.parse_u64 can fail")
+    assert lines_covered(shop(), "shop.parse") == "10 11 12 13 14"
+    let g = told_of(r##"fn f<T: ?Discard>(x: T) -> str fails { Odd } {
+    // why?
+    "a? $x $${b?} ${read("c?")?} d?"
+}"##)
+    assert g.len() == 1 && g[0] == "3 stops must | line 3: read can fail with Odd; it leaves the function"
+}
+
+test "a function that calls itself is not its own helper" {
+    let .Some(x) = part(shop(), "shop.count_down") else { fail std.NotFound {} }
+    assert x.helpers.len() == 0 && x.covers == ["shop.count_down:57"]
+    let .Some(w) = part(project("app.f", [code("app.f", 1, "fn f() { f() }")]), "whole") else { fail std.NotFound {} }
+    assert ids(w.funcs) == "app.f"
+}
+
+test "raising an error, and asserts outside tests" {
+    let f = told(shop(), "shop.ship")
+    assert f.len() == 2
+    assert f[0] == "62 stops must | line 62: raises Lost; it leaves the function"
+    assert f[1] == "64 stops must | line 64: raises Late; it leaves the function"
+    // `} else if o > 5 {` does something, `} else {` doesn't.
+    assert lines_covered(shop(), "shop.ship") == "61 62 63 64 66 67"
+    assert told(shop(), "shop.mean")[0] == "78 crash must | line 78: crashes the program unless n > 0"
+    assert told_of("fn f(a: u64) { assert a + 1 > 2 }")[0] == "1 crash must | line 1: crashes the program unless a + 1 > 2; a + 1 can get too big, which crashes the program"
+}
+
+test "only arithmetic that can crash is a crash" {
+    // Decimal numbers and dividing by a written number are safe.
+    assert told_of("fn f(a: f64, n: u64) -> f64 { a * 2.0 + n.to_f64() / 3.0 }").len() == 0
+    assert told_of("fn f(n: u64) -> u64 { n / 10 % 7 }").len() == 0
+    assert told_of("fn f(n: u64) -> u64 { 60 * 60 }").len() == 0
+    assert told_of("fn f(n: u64) -> i64 {\n    let a = go(n)\n    -a\n}").len() == 0
+    assert told_of("@overflow(wrap)\nfn f(n: u64) -> u64 { n * 31 }").len() == 0
+    assert told_of("fn f(n: u64, d: u64) -> u64 { n / d }")[0] == "1 crash | line 1: n / d can divide by zero, which crashes the program"
+    // One fact per line, however many ways there are.
+    assert told_of("fn f(v: Vec<u64>, i: u64) -> u64 { v[i] + v[i + 1] }").len() == 1
+}
+
+test "a call over several lines keeps the line of its name" {
+    let f = told(shop(), "shop.main")
+    assert f[1].starts_with("90 caught must | line 90: shop.ship can fail with Order; caught at line 91 when it is Late, which prints a message and returns 3 from the function; caught at line 92 when it is Lost, which returns 4 from the function without showing a message")
+    assert f[4] == "96 sends must | line 96: writes the file \"out.txt\" (std.sys.write_text)"
+    assert f[5] == "99 caught must | line 99: std.sys.write_text can fail with IoError; caught at line 102, which prints a message"
+}
+
+test "an absent value makes the function give back nothing" {
+    assert told(shop(), "shop.first_of")[0] == "52 stops must | line 52: xs.get_cloned can give back nothing (.None); the function then gives that back at once"
+}
+
+test "ending the program is a fact" {
+    assert told_of("fn f() {\n    std.sys.Process.exit(3)\n}")[0] == "2 stops must | line 2: ends the whole program at once (std.sys.Process.exit)"
+}
+
+test "outside uses are told apart from sends" {
+    let read = outside("std.sys.Fs.open", "path", "path, std.sys.OpenHow.Read") ?? Outside { kind: "", does: "" }
+    let write = outside("std.sys.Fs.open", "path", "path, .Append") ?? Outside { kind: "", does: "" }
+    assert read.kind == "uses" && write.kind == "sends"
+    assert (outside("std.sys.Clock.now", "", "") ?? Outside { kind: "", does: "" }).kind == "uses"
+    assert (outside("std.sys.Process.run", "cmd", "") ?? Outside { kind: "", does: "" }).does == "runs another program named in cmd"
+    assert outside("std.sys.Env.Test.set", "", "") is .None
+    assert outside("std.sys.OpenHow.Read", "", "") is .None
+    assert outside("app.Fs.read", "", "") is .None
+}
+
+test "methods resolve by type, or by name when only one fits" {
+    let line = code("cart.Line.total", 1, "pub fn Line.total(l: Line) -> u64 { 1 }")
+    let order = code("cart.Order.total", 2, "pub fn Order.total(o: Order) -> u64 { 2 }")
+    let layer = code("cart.Shop.Live.sell", 3, "fn sell(n: u64) -> u64 { 3 }")
+    let user = code("cart.use", 4, "fn use(l: Line, x: str) -> u64 { l.total() }")
+    let both = project("", [line.clone(), order.clone(), layer.clone(), user])
+    let .Some(a) = part(both, "cart.use") else { fail std.NotFound {} }
+    assert ids(a.helpers) == "cart.Line.total"
+    let .Some(b) = part(project("", [line.clone(), order.clone(), code("cart.any", 5, "fn any() { pick().total() }")]), "cart.any") else { fail std.NotFound {} }
+    assert b.helpers.len() == 0
+    let .Some(c) = part(project("", [line.clone(), code("cart.any", 5, "fn any() { pick().total() }")]), "cart.any") else { fail std.NotFound {} }
+    assert ids(c.helpers) == "cart.Line.total"
+    let .Some(d) = part(project("", [layer.clone(), code("cart.buy", 6, "fn buy() { Shop.sell(1) }")]), "cart.buy") else { fail std.NotFound {} }
+    assert ids(d.helpers) == "cart.Shop.Live.sell"
+}
+
+test "a local name hides a function, and another namespace needs its full name" {
+    let helper = code("app.helper", 1, "fn helper() -> u64 { 1 }")
+    let hidden = code("app.a", 2, "fn a(helper: u64 -> u64) { helper(1) }")
+    let other = code("app.deep.b", 3, "fn b() { helper() }")
+    let full = code("app.deep.c", 4, "fn c(xs: Vec<u64>) { xs.each(app.helper) }")
+    let p = project("", [helper, hidden, other, full])
+    for id in ["app.a", "app.deep.b"] {
+        let .Some(x) = part(p, id) else { fail std.NotFound {} }
+        assert x.helpers.len() == 0
+    }
+    let .Some(x) = part(p, "app.deep.c") else { fail std.NotFound {} }
+    assert ids(x.helpers) == "app.helper"
+}
+
+test "signatures from blood give failures their real names" {
+    let .Some(x) = part(project("", [code("app.f", 1, "fn f() fails { A, B } {\n    std.zip.open(1)?\n    x.odd()?\n}")]), "app.f") else { fail std.NotFound {} }
+    assert x.facts[0].text == "line 2: std.zip.open can fail; it leaves the function, which can fail with A or B"
+    assert library_calls(x) == ["std.zip.open"]
+    let printed = "# A list\npub fn std.zip.open<T>(a: u64, f: (T) -> u64 fails E) -> std.zip.File needs { std.sys.Fs } fails { std.zip.Bad, std.Malformed }\nerror: not found\n"
+    let rich = with_signatures(x, signatures(printed, library_calls(x)))
+    assert rich.facts[0].text == "line 2: std.zip.open can fail with zip.Bad or Malformed; it leaves the function"
+    assert rich.facts[1] == x.facts[1] && rich.covers == x.covers
+    assert with_signatures(x, signatures("nonsense", ["std.zip.open"])) == x
+}
+
+test "read_sig reads what blood prints" {
+    let s = read_sig("pub fn std.text.split_once(s: str, sep: str) -> std.text.Pair fails { NotFound }")
+    assert s.name == "std.text.split_once" && s.gives == "std.text.Pair" && s.fails == ["NotFound"]
+    assert s.params.len() == 2 && s.params[1].0 == "sep" && s.params[1].1 == "str"
+    let e = read_sig("fn std.Vec.sort_by<T>(mut v: std.Vec<T>, cmp: (T, T) -> std.Ordering fails E) fails E")
+    assert e.fails == ["E"] && e.gives == ""
+}
+
+test "the fingerprint follows the code, not its line endings or order" {
+    let a = code("app.a", 1, "fn a() {\n    1\n}")
+    let b = code("app.b", 9, "fn b() {\n    2\n}")
+    let dos = a.clone()
+    dos.source = ["fn a() {\r", "    1\r", "}\r"]
+    let changed = code("app.a", 1, "fn a() {\n    3\n}")
+    let blank = veinboard.Part { id: "whole", funcs: [], helpers: [], covers: [], facts: [] }
+    let print = fingerprint(veinboard.Part { funcs: [a.clone(), b.clone()], ..blank.clone() })
+    assert print.len() == 64
+    assert print == fingerprint(veinboard.Part { funcs: [b.clone(), dos], ..blank.clone() })
+    assert print != fingerprint(veinboard.Part { funcs: [changed, b.clone()], ..blank.clone() })
+    assert print != fingerprint(veinboard.Part { funcs: [a.clone()], ..blank.clone() })
+}
+
+test "windows line endings change nothing" {
+    let p = sample()
+    for f in mut p.funcs { for l in mut f.source { l.push("\r") } }
+    assert part(p, "top3.main") is .Some(_) && told(p, "top3.main") == told(sample(), "top3.main")
+    assert lines_covered(p, "top3.totals") == lines_covered(sample(), "top3.totals")
+}
+
+test "a large program gets an overview by function, a small one by line" {
+    let start = "pub fn main() {\n    std.sys.Stdio.eprintln(\"a\")\n"
+    for i in 0..40 { start.push("    step_$i()\n") }
+    start.push("}")
+    let funcs: Vec<veinboard.Func> = [code("app.main", 1, start)]
+    for i in 0..40 { funcs.push(code("app.step_$i", 100 + i * 10, "fn step_$i() {\n    let a = 1\n    let b = 2\n    std.sys.Stdio.eprintln(\"step\")\n    work(a, b)\n}")) }
+    let all = project("app.main", funcs)
+    let p = veinboard.facts.part(all, "whole") ?? fail std.NotFound {}
+    assert is_overview(p) && p.covers.len() == 41 && p.covers[0] == "app.main"
+    // Every function prints to the same place; saying so once is enough.
+    assert [f.id.clone() for f in p.facts if f.must && f.kind == "sends"].len() == 1
+    assert note(p) != ""
+    let one = veinboard.facts.part(all, "app.step_1") ?? fail std.NotFound {}
+    assert !is_overview(one) && one.covers.len() == 4 && note(one) == ""
+}

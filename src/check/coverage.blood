@@ -1,0 +1,218 @@
+/// Whether every line that does something is explained by some step.
+namespace veinboard.check
+
+/// A step may explain this many lines without looking like a way around the check.
+const LUMP_MIN: u64 = 6
+/// Past this many lines, one step holding nearly everything is suspicious however busy the others look.
+const LUMP_MAX: u64 = 20
+
+/// One line some step has to cover.
+priv struct Need { ref: str, func: str, line: u64 }
+
+priv struct Coverage {
+    needs: Vec<Need>
+    /// For each step, the positions in `needs` it covers, each once.
+    by_step: Vec<Vec<u64>>
+    covered: Vec<bool>
+    /// Where a step names something that isn't in the part.
+    unknown: Vec<str>
+}
+
+/// What a `covers` entry stands for: some lines of one function.
+@derive(Eq)
+priv struct Span { func: str, from: u64, to: u64 }
+
+priv fn measure(chart: veinboard.Chart, part: veinboard.Part) -> Coverage {
+    let needs = needed(part)
+    let places: Map<str, u64> = Map.new()
+    for i in 0..needs.len() { places.insert(needs[i].ref.clone(), i) }
+    let covered: Vec<bool> = Vec.filled(needs.len(), false)
+    let by_step: Vec<Vec<u64>> = []
+    let unknown: Vec<str> = []
+    for i in 0..chart.steps.len() {
+        let mine: Vec<bool> = Vec.filled(needs.len(), false)
+        for ref in chart.steps[i].covers {
+            if places.lookup(ref) is .Some(at) {
+                mine[at] = true
+                continue
+            }
+            match span(ref, part, needs) {
+                .None => unknown.push("\"$ref\" in ${step_name(chart, i)}"),
+                .Some(s) => for k in 0..needs.len() {
+                    // In an overview a function counts as a whole, whichever of its lines is named.
+                    let inside = needs[k].line >= s.from && needs[k].line <= s.to || needs[k].line == 0
+                    if inside && needs[k].func == s.func { mine[k] = true }
+                },
+            }
+        }
+        let list: Vec<u64> = []
+        for k in 0..needs.len() {
+            if mine[k] {
+                covered[k] = true
+                list.push(k)
+            }
+        }
+        by_step.push(move list)
+    }
+    Coverage { needs, by_step, covered, unknown }
+}
+
+/// The part's own list, plus any function that has a body but no entry in it, so a gap in the list
+/// can't become a gap in the explanation.
+priv fn needed(part: veinboard.Part) -> Vec<Need> {
+    let out: Vec<Need> = []
+    let seen: Set<str> = Set.new()
+    let listed: Set<str> = Set.new()
+    for ref in part.covers {
+        if !seen.insert(ref.clone()) { continue }
+        let need = match split_ref(ref) {
+            .Some(s) => Need { ref: ref.clone(), func: s.func.clone(), line: s.from },
+            .None => Need { ref: ref.clone(), func: ref.clone(), line: 0 },
+        }
+        let _ = listed.insert(need.func.clone())
+        out.push(move need)
+    }
+    for f in part.funcs {
+        if !listed.contains(f.id) && has_body(f) {
+            out.push(Need { ref: "${f.id}:${f.line}", func: f.id.clone(), line: f.line })
+        }
+    }
+    out
+}
+
+priv fn has_body(f: veinboard.Func) -> bool {
+    let whole = std.text.join(f.source, "\n")
+    let at = whole.find(f.signature) ?? return false
+    let body: view str = whole[at + f.signature.len()..]
+    for line in body.lines() {
+        let code = line.trim()
+        if code.starts_with("//") { continue }
+        for b in 0..code.len() {
+            let c = code.byte(b)
+            if c != '{' && c != '}' && c != ' ' { return true }
+        }
+    }
+    false
+}
+
+/// "app.main:4" or "app.main:4-9". `.None` when it isn't written like that.
+priv fn split_ref(ref: str) -> Option<Span> {
+    let at = std.text.rfind(ref, ":") ?? return .None
+    let func = ref[..at].trim()
+    let lines = ref[at + 1..].clone().replace("–", "-").replace("—", "-")
+    let from = lines.clone()
+    let to = lines.clone()
+    if lines.contains("-") {
+        let halves = lines.split_once("-") ?? return .None
+        from = halves.before.clone()
+        to = halves.after.clone()
+    }
+    let a = std.num.parse_u64(from.trim()) ?? return .None
+    let b = std.num.parse_u64(to.trim()) ?? return .None
+    if func.is_empty() || b < a { return .None }
+    .Some(Span { func, from: a, to: b })
+}
+
+/// The lines `ref` stands for, or `.None` when the part has no such lines. Lines that need no
+/// explaining, such as a signature, are still real, so naming one is harmless.
+priv fn span(ref: str, part: veinboard.Part, needs: Vec<Need>) -> Option<Span> {
+    let whole = ref.trim()
+    if has_func(part.funcs, whole) { return .Some(Span { func: whole, from: 0, to: std.u64.MAX }) }
+    let s = split_ref(whole) ?? return .None
+    let known = false
+    for f in part.funcs {
+        if f.id != s.func { continue }
+        known = true
+        if s.from >= f.line && s.to <= last_line(f) { return .Some(s) }
+    }
+    if known { return .None }
+    for n in needs {
+        if n.func == s.func && n.line >= s.from && n.line <= s.to { return .Some(s) }
+    }
+    .None
+}
+
+/// One issue per function, with every missing line quoted for the AI.
+priv fn uncovered(part: veinboard.Part, coverage: Coverage) -> Vec<veinboard.Issue> {
+    let out: Vec<veinboard.Issue> = []
+    let done: Set<str> = Set.new()
+    let pieces: Vec<str> = []
+    for i in 0..coverage.needs.len() {
+        if !coverage.covered[i] && coverage.needs[i].line == 0 { pieces.push(coverage.needs[i].ref.clone()) }
+    }
+    if !pieces.is_empty() {
+        out.push(issue("uncovered", if pieces.len() == 1 { "One piece of this program isn't part of any step here." } else { "${pieces.len()} pieces of this program aren't part of any step here." }, "No step covers these functions. Put each in the \"covers\" of the step it helps with, or add a step for what it does: ${std.text.join(pieces, ", ")}."))
+    }
+    for i in 0..coverage.needs.len() {
+        let func = coverage.needs[i].func
+        if coverage.needs[i].line == 0 { continue }
+        if coverage.covered[i] || !done.insert(func.clone()) { continue }
+        let total: u64 = 0
+        let missing: u64 = 0
+        let list = ""
+        for k in 0..coverage.needs.len() {
+            let need = coverage.needs[k]
+            if need.func != func { continue }
+            total += 1
+            if coverage.covered[k] { continue }
+            missing += 1
+            list.push("\n- ${need.ref}: ${source_at(part, need.func, need.line)}")
+        }
+        let lines = if missing == 1 { "1 line" } else { "$missing lines" }
+        let text = if missing == total { "A whole piece of this program isn't explained here ($lines)." } else { "Part of this program isn't explained here ($lines)." }
+        out.push(issue("uncovered", text, "No step covers these lines of $func. Say what they do, in the step where it happens or in a new step, and add each reference to that step's \"covers\":$list"))
+    }
+    out
+}
+
+/// Catches charts that pass the count without explaining: one step that claims nearly every line,
+/// or mostly steps that claim none.
+priv fn crowding(chart: veinboard.Chart, part: veinboard.Part, coverage: Coverage) -> Vec<veinboard.Issue> {
+    let total = coverage.needs.len()
+    let steps = chart.steps.len()
+    for i in 0..steps {
+        // A step that opens a function may hand all of its lines to that function's own chart.
+        let opens = chart.steps[i].opens
+        let handed = opens != part.id && has_func(part.funcs, opens)
+        let own: Vec<bool> = Vec.filled(total, false)
+        let held: u64 = 0
+        let left = total
+        for k in 0..total {
+            if handed && coverage.needs[k].func == opens { left -= 1 }
+        }
+        for k in coverage.by_step[i] {
+            own[k] = true
+            if !(handed && coverage.needs[k].func == opens) { held += 1 }
+        }
+        if held < LUMP_MIN || held * 5 < left * 4 { continue }
+        let idle: u64 = 0
+        let added: Vec<bool> = Vec.filled(total, false)
+        for j in 0..steps {
+            if j == i { continue }
+            let new = false
+            for k in coverage.by_step[j] {
+                if !own[k] {
+                    new = true
+                    added[k] = true
+                }
+            }
+            if !new { idle += 1 }
+        }
+        let extra: u64 = 0
+        for a in added {
+            if a { extra += 1 }
+        }
+        let empty_rest = steps > 1 && idle * 2 >= steps - 1
+        if empty_rest || (held >= LUMP_MAX && extra * 10 <= left) {
+            return [issue("uncovered", "One step claims to explain nearly everything, so something may be missing.", "${step_name(chart, i)} covers $held of $left lines${if steps > 1 { " while the other steps add almost none" } else { " on its own" }}. Give each step only the lines it really explains, and add steps for what isn't explained yet.")]
+        }
+    }
+    let idle: u64 = 0
+    for list in coverage.by_step {
+        if list.is_empty() { idle += 1 }
+    }
+    if total >= LUMP_MIN && idle * 2 > steps {
+        return [issue("uncovered", "Most steps don't match anything in the program, so something may be missing.", "$idle of $steps steps cover no line. Give each step the lines it explains in \"covers\", and remove steps that explain nothing.")]
+    }
+    []
+}

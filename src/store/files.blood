@@ -1,0 +1,174 @@
+/// The files in `.veinboard`: reading them, replacing them whole, and putting damaged ones aside.
+///
+/// Every change happens while holding one lock (`hold`), because the server and the workers all write
+/// here. The operating system drops the lock when a program ends, however it ends, so a crash can't
+/// leave it held. Functions named `held_*` are only for use while holding it.
+namespace veinboard.store
+
+/// `review.json`: a `veinboard.Review`, and what only the store needs.
+@derive(std.Json, Eq)
+priv struct Kept {
+    marks: Vec<veinboard.Mark>
+    feedback: Vec<veinboard.Feedback>
+    /// Steps marked "again" that were marked "wrong" before their chart changed, so that complaint
+    /// survives a second change too.
+    @std.Json(default: true, omit_empty) was_wrong: Vec<Spot>
+}
+
+@derive(std.Json, Eq)
+priv struct Spot { part: str, step: str }
+
+/// Windows won't replace a file that another program, such as a virus scanner, has open. One try
+/// already waits about 60 ms for it to let go, so this makes about 300.
+priv const SAVE_TRIES: u64 = 5
+
+priv enum Found<T> {
+    Missing
+    Good(T)
+    /// Not something this version can read without losing part of it.
+    Damaged
+    /// The computer refused, so nothing is known about what the file holds.
+    Refused(std.sys.IoError)
+}
+
+/// The folder saved files go in. A project that is one `.blood` file gets a folder of its own, so
+/// two such files side by side don't share a review.
+priv fn folder(root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !(std.sys.Fs.stat(root)?.kind is .File) { return std.path.join(root, ".veinboard") }
+    let flavor = std.path.host_flavor()
+    let beside = std.path.join(std.path.parent_in(flavor, root) ?? "", ".veinboard")
+    std.path.join(beside, slug(std.path.file_name_in(flavor, root) ?? root))
+}
+
+/// `folder` as people would look for it, starting from the project.
+priv fn shown(dir: str) -> str {
+    let name = std.path.file_name(dir) ?? ""
+    if name == ".veinboard" { name } else { ".veinboard/$name" }
+}
+
+priv fn chart_file(dir: str, part: str) -> str { "$dir/charts/${slug(part)}.json" }
+priv fn job_file(dir: str, part: str) -> str { "$dir/jobs/${slug(part)}.json" }
+priv fn review_file(dir: str) -> str { "$dir/review.json" }
+
+/// `folder`, made ready to save in. Fails when the project itself isn't there.
+priv fn ready(root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = folder(root)?
+    std.sys.Fs.make_dir_all("$dir/jobs/live")?
+    std.sys.Fs.make_dir_all("$dir/charts")?
+    let ignore = "$dir/.gitignore"
+    if !std.sys.Fs.exists(ignore)? { std.sys.Fs.write_atomic(ignore, "jobs/\n")? }
+    dir
+}
+
+/// Waits until no other VeinBoard program is changing files in `dir`, and keeps the others waiting
+/// until the lock is released. The lock is a file in `jobs`, which git ignores.
+priv fn hold(dir: str) -> std.sys.Fs.Lock needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.lock_path("$dir/jobs/saving")?
+}
+
+priv fn look<T: std.Json>(path: str) -> Found<T> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { path: p, kind } => {
+            return if kind is .NotFound { .Missing } else { .Refused(std.sys.io(kind, p)) }
+        },
+        std.Malformed { .. } => return .Damaged,
+    }
+    read_whole<T>(text)
+}
+
+/// `text` as a `T`, unless `T` has no place for something in it. A newer version may have added
+/// that, and saving again would lose it.
+priv fn read_whole<T: std.Json>(text: str) -> Found<T> {
+    let value = std.json.decode<T>(text) catch { std.json.Bad { .. } => return .Damaged }
+    let before = std.json.Value.parse(text) catch { std.json.Bad { .. } => return .Damaged }
+    let after = std.json.Value.parse(std.json.encode(value)) catch { std.json.Bad { .. } => return .Damaged }
+    if loses(before, after) { .Damaged } else { .Good(value) }
+}
+
+/// Whether `before` holds a field that `after` doesn't.
+priv fn loses(before: std.json.Value, after: std.json.Value) -> bool {
+    match before {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let .Some(same) = after.get_view(keys[i]) else {
+                    // Empty lists and texts are left out when saving, and losing one loses nothing.
+                    if values[i].is_array() && values[i].len() == 0 || values[i].as_str() == .Some("") { continue }
+                    return true
+                }
+                if loses(values[i], same) { return true }
+            }
+            false
+        },
+        .List { items } => {
+            for i in 0..items.len() {
+                let .Some(same) = after.at_view(i) else { return true }
+                if loses(items[i], same) { return true }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+/// The saved file at `path`. A damaged one is put aside first, and one the computer won't let us
+/// read is a failure, so that nothing gets saved over either.
+priv fn held_load<T: std.Json>(path: str) -> Option<T> needs { std.sys.Fs } fails { std.sys.IoError } {
+    match move look<T>(path) {
+        .Good(value) => .Some(value),
+        .Missing => .None,
+        .Damaged => {
+            held_put_aside(path)?
+            .None
+        },
+        .Refused(why) => fail why,
+    }
+}
+
+/// Renames a file to the first free `<name>.damaged-<n>`.
+priv fn held_put_aside(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n: u64 = 1
+    while std.sys.Fs.exists("$path.damaged-$n")? { n += 1 }
+    std.sys.Fs.rename(path, "$path.damaged-$n")?
+}
+
+/// Replaces the file at `path` in one step, so a reader sees the old text or the new, never half,
+/// and flushes it to the disk first, so a power cut can't leave an empty file.
+priv fn held_save<T: std.Json>(path: str, value: T) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    std.json.encode_pretty_into(value, std.json.PrettyOptions {}, mut out)
+    out.push_byte('\n')
+    for _ in 1..SAVE_TRIES {
+        try {
+            std.sys.Fs.write_durable(path, out.view_of(), .Ordered)?
+            return
+        } catch {
+            std.sys.IoError { path: p, kind } => {
+                if !(kind is .Denied | .NotPermitted | .Other { .. }) { fail std.sys.io(kind, p) }
+            },
+        }
+    }
+    std.sys.Fs.write_durable(path, out.view_of(), .Ordered)?
+}
+
+priv fn held_review(dir: str) -> Kept needs { std.sys.Fs } fails { std.sys.IoError } {
+    held_load<Kept>(review_file(dir))? ?? Kept { marks: [], feedback: [], was_wrong: [] }
+}
+
+/// The saved file at `path` for a reader, who can do without it. If anything is wrong it looks again
+/// under the lock, because another program may have been replacing the file just then.
+priv fn load<T: std.Json>(root: str, path: str) -> Option<T> needs { std.sys.Fs } {
+    match move look<T>(path) {
+        .Good(value) => .Some(value),
+        .Damaged | .Refused(_) => load_locked<T>(root, path) catch {
+            // `warning` tells people about a file that can't be read or moved.
+            std.sys.IoError { .. } => .None,
+        },
+        .Missing => .None,
+    }
+}
+
+priv fn load_locked<T: std.Json>(root: str, path: str) -> Option<T> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let held = hold(ready(root)?)?
+    defer std.sys.Fs.Lock.release(move held)
+    held_load<T>(path)?
+}

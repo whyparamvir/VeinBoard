@@ -1,0 +1,175 @@
+/// Whether a chart can be drawn and followed at all.
+namespace veinboard.check
+
+const MAX_STEPS: u64 = 40
+const STEP_KINDS: [str; 4] = ["step", "question", "repeat", "end"]
+const NOTE_KINDS: [str; 5] = ["uses", "sends", "stops", "crashes", "answer"]
+
+priv fn shape(chart: veinboard.Chart, part: veinboard.Part, coverage: Coverage, words: Vocabulary) -> Vec<veinboard.Issue> {
+    let out: Vec<veinboard.Issue> = []
+    out.append_move(ids(chart))
+    out.append_move(nesting(chart))
+    out.append_move(kinds(chart))
+    out.append_move(titles(chart))
+    let n = chart.steps.len()
+    if n > MAX_STEPS {
+        out.push(issue("shape", "There are too many steps to follow ($n).", "The chart has $n steps and the limit is $MAX_STEPS. Join steps that belong together, and move their \"covers\" and \"notes\" to the joined step."))
+    }
+    if !finishes(chart, words) {
+        out.push(issue("shape", "It doesn't say where this finishes.", "No step has kind \"end\". Give the step where the work finishes kind \"end\". Only if it really never finishes, make the last outer step a \"repeat\" with the other steps inside it."))
+    }
+    let opens = bad_opens(chart, part)
+    if !opens.is_empty() {
+        out.push(issue("shape", "A step offers more detail that doesn't exist.", "\"opens\" must be \"\" or the id of a function you were given. Fix: ${std.text.join(opens, "; ")}."))
+    }
+    if !coverage.unknown.is_empty() {
+        out.push(issue("shape", "It points at parts of the program that don't exist.", "These \"covers\" don't match any reference you were given: ${std.text.join(coverage.unknown, "; ")}. Use only references from the list, written \"<function id>:<line>\", \"<function id>:<first>-<last>\", or the function id alone for all of its lines."))
+    }
+    out
+}
+
+priv fn ids(chart: veinboard.Chart) -> Vec<veinboard.Issue> {
+    let out: Vec<veinboard.Issue> = []
+    let seen: Set<str> = Set.new()
+    let blank: Vec<str> = []
+    let repeated: Vec<str> = []
+    for i in 0..chart.steps.len() {
+        let id = chart.steps[i].id
+        if is_blank(id) {
+            blank.push("${i + 1}")
+        } else if !seen.insert(id.clone()) && !repeated.contains(id) {
+            repeated.push(id.clone())
+        }
+    }
+    if !blank.is_empty() {
+        out.push(issue("shape", "Some steps can't be told apart, so marks and feedback would get mixed up.", "Every step needs an \"id\", such as \"s1\". Missing on step number ${std.text.join(blank, ", ")}."))
+    }
+    if !repeated.is_empty() {
+        out.push(issue("shape", "Two steps can't be told apart, so marks and feedback would get mixed up.", "Every step needs its own \"id\". Used more than once: ${std.text.join(repeated, ", ")}. Check every \"inside\" after renaming."))
+    }
+    out
+}
+
+/// Each `inside` has to name an earlier "repeat", and following them outward has to come to an end.
+priv fn nesting(chart: veinboard.Chart) -> Vec<veinboard.Issue> {
+    let out: Vec<veinboard.Issue> = []
+    let lost: Vec<str> = []
+    let wrong: Vec<str> = []
+    let late: Vec<str> = []
+    let circular: Vec<str> = []
+    for i in 0..chart.steps.len() {
+        let inside = chart.steps[i].inside
+        if inside.is_empty() { continue }
+        let round = circles(chart, i)
+        if round { circular.push(step_name(chart, i)) }
+        match index_of(chart, inside) {
+            .None => lost.push("${step_name(chart, i)} is inside \"$inside\""),
+            .Some(at) => {
+                if chart.steps[at].kind != "repeat" {
+                    wrong.push("${step_name(chart, i)} is inside \"$inside\", which has kind \"${chart.steps[at].kind}\"")
+                }
+                if at > i && !round { late.push("${step_name(chart, i)} is inside \"$inside\"") }
+            },
+        }
+    }
+    if !circular.is_empty() {
+        out.push(issue("shape", "Some steps are inside each other, so there is no way to follow them.", "Following \"inside\" from ${std.text.join(circular, ", ")} never reaches an outer step. The outermost \"repeat\" needs \"inside\": \"\"."))
+    }
+    if !lost.is_empty() {
+        out.push(issue("shape", "A step belongs to a group that doesn't exist.", "\"inside\" must be \"\" or the id of a step with kind \"repeat\". No such step: ${std.text.join(lost, "; ")}."))
+    }
+    if !wrong.is_empty() {
+        out.push(issue("shape", "A step is shown inside something that doesn't repeat.", "\"inside\" must be \"\" or the id of a step with kind \"repeat\". Fix: ${std.text.join(wrong, "; ")}."))
+    }
+    if !late.is_empty() {
+        out.push(issue("shape", "A step comes before the group it belongs to.", "List a \"repeat\" step before the steps inside it. Listed too early: ${std.text.join(late, "; ")}."))
+    }
+    out
+}
+
+priv fn index_of(chart: veinboard.Chart, id: str) -> Option<u64> {
+    for i in 0..chart.steps.len() {
+        if chart.steps[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn circles(chart: veinboard.Chart, start: u64) -> bool {
+    let at = start
+    for _ in 0..chart.steps.len() {
+        match index_of(chart, chart.steps[at].inside) {
+            .None => return false,
+            .Some(next) => at = next,
+        }
+        if chart.steps[at].inside.is_empty() { return false }
+    }
+    true
+}
+
+priv fn kinds(chart: veinboard.Chart) -> Vec<veinboard.Issue> {
+    let bad: Vec<str> = []
+    for i in 0..chart.steps.len() {
+        let step = chart.steps[i]
+        if !one_of(step.kind, STEP_KINDS) {
+            bad.push("${step_name(chart, i)} has kind \"${step.kind}\"")
+        }
+        for note in step.notes {
+            if !one_of(note.kind, NOTE_KINDS) {
+                bad.push("a note in ${step_name(chart, i)} has kind \"${note.kind}\"")
+            }
+        }
+    }
+    if bad.is_empty() { return [] }
+    [issue("shape", "Part of this can't be drawn.", "A step's kind is \"step\", \"question\", \"repeat\" or \"end\". A note's kind is \"uses\", \"sends\", \"stops\", \"crashes\" or \"answer\". Fix: ${std.text.join(bad, "; ")}.")]
+}
+
+priv fn one_of(word: str, list: [str]) -> bool {
+    for x in list {
+        if x == word { return true }
+    }
+    false
+}
+
+priv fn titles(chart: veinboard.Chart) -> Vec<veinboard.Issue> {
+    let out: Vec<veinboard.Issue> = []
+    if is_blank(chart.title) {
+        out.push(issue("shape", "This explanation has no title.", "\"title\" is blank. Say in a few plain words what the program does."))
+    }
+    let blank: Vec<str> = []
+    for i in 0..chart.steps.len() {
+        if is_blank(chart.steps[i].title) { blank.push(step_name(chart, i)) }
+    }
+    if !blank.is_empty() {
+        out.push(issue("shape", if blank.len() == 1 { "One step doesn't say what it does." } else { "${blank.len()} steps don't say what they do." }, "\"title\" is blank on ${std.text.join(blank, ", ")}. Say in a few plain words what happens there."))
+    }
+    out
+}
+
+/// True when some step is an "end", or when the last outer step repeats and nothing in the code says
+/// that it has to stop.
+priv fn finishes(chart: veinboard.Chart, words: Vocabulary) -> bool {
+    let last = ""
+    for step in chart.steps {
+        if step.kind == "end" { return true }
+        if step.inside.is_empty() { last = step.kind.clone() }
+    }
+    last == "repeat" && (words.endless || !words.loops)
+}
+
+priv fn bad_opens(chart: veinboard.Chart, part: veinboard.Part) -> Vec<str> {
+    let bad: Vec<str> = []
+    for i in 0..chart.steps.len() {
+        let opens = chart.steps[i].opens
+        if !opens.is_empty() && !has_func(part.funcs, opens) && !has_func(part.helpers, opens) {
+            bad.push("${step_name(chart, i)} opens \"$opens\"")
+        }
+    }
+    bad
+}
+
+priv fn has_func(funcs: Vec<veinboard.Func>, id: str) -> bool {
+    for f in funcs {
+        if f.id == id { return true }
+    }
+    false
+}

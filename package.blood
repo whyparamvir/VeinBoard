@@ -1,0 +1,18 @@
+/// VeinBoard: explains what a Blood program does, in human language, so people can check its logic.
+Package {
+    name: "veinboard"
+    version: "0.1.0"
+    src: "src"
+    entry: "veinboard.main"
+    // Only to find this program's own file, so it can start explanations in the background.
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "mcp", source: .Blood }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

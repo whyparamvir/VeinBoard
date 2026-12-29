@@ -1,0 +1,247 @@
+/// Lets any AI app that speaks MCP explain the program itself, show it to the person it works with,
+/// and get their feedback.
+namespace veinboard.mcp
+
+/// Some apps only read the first 512 letters of this.
+priv const ABOUT: str = "VeinBoard shows the person you work with what their Blood program does, as flowcharts in plain language in their browser, and sends you what they want changed. When they mention VeinBoard or want to check the program's logic, call get_feedback first, then list_parts, and do what each reply says comes next. ask_for_review opens the board and waits until they send something."
+
+/// How an agent works with VeinBoard from start to finish. Also the text of the skill that
+/// `veinboard.connect` adds to a project.
+pub const HOW: str = """
+    VeinBoard shows the person you are working with what this program does, as flowcharts in plain language in their browser. They check the logic there and send you what should change. Use VeinBoard's tools like this:
+
+    1. Call get_feedback. If they have already sent something, go on with step 4.
+    2. Call list_parts. Explain the whole program if that isn't done yet, and every part that is out of date: call get_part, write the chart it asks for, and send it with submit_chart. If the reply lists problems, correct them and send the whole chart again, at most twice. Leave the parts that were never explained, unless the person named one: they can ask for them on the board.
+    3. Call ask_for_review. It opens the board and waits, often for many minutes, until they send something. That is how it should be, so don't stop it.
+    4. Do what the reply says, then go back to step 3. Go on until they say that it looks right.
+
+    The person reads the charts and your answers on the board, so don't paste them into the chat. Write everything they read there in plain words, without code.
+
+    """
+
+/// Serves MCP over standard input and output until the client closes it. Returns an exit code.
+/// `most_wait` is how many milliseconds one call may take in this app, or 0 when that isn't known.
+pub fn serve(root: str, program: str, most_wait: u64) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.tasks.Tasks, std.os.Libc } {
+    provide { Board.Folder(root.clone(), program.clone()) } { talk(most_wait) }
+}
+
+/// How often to look whether the reviewer has sent something, in nanoseconds.
+priv const LOOK_NS: u64 = 400_000_000
+
+/// The conversation with one app. Only protocol messages go to standard output.
+priv fn talk(most_wait: u64) -> u8 needs { std.sys.Stdio, Board, std.tasks.Tasks, std.os.Libc } {
+    let input = std.sync.Channel.new<Vec<u8>>(8)
+    defer std.sync.Channel.release(move input)
+    let code: u8 = 0
+    scope {
+        // Reading goes on while an answer is held back, so the app can still ask for other things.
+        let reading = fork {
+            let sink = input.sink()
+            read_all(sink)
+            std.sync.Sink.release(move sink)
+        }
+        let (result, ended) = answer_all(input, most_wait)
+        code = result
+        // Reading can't be interrupted. If the app is gone but its input is still open, only leaving helps.
+        if !ended { std.os.exit(code) }
+        let _ = std.tasks.Task.join(move reading)
+    }
+    code
+}
+
+/// Answers the app until it leaves. Returns an exit code, and whether its input has ended.
+priv fn answer_all(input: std.sync.Channel<Vec<u8>>, most_wait: u64) -> (u8, bool) needs { std.sys.Stdio, Board } {
+    let memory = Memory { most_wait }
+    let out = try {
+        let session = open()?
+        let lines = lines_of(session)?
+        loop {
+            match move next_from(mut lines, mut session, input, LOOK_NS)? {
+                .Event(event) => handle(mut session, mut memory, move event),
+                .Quiet => (),
+                .Ended => break,
+            }
+            pass_on(mut session, mut memory)
+        }
+        (0u8, true)
+    } catch {
+        mcp.Error { message, .. } => { std.sys.Stdio.eprintln("VeinBoard's MCP server couldn't start: $message"); (1u8, false) },
+        // The app closed its end, which is how some of them leave.
+        std.sys.IoError { .. } => (0u8, false),
+    }
+    stop_waiting(mut memory)
+    out
+}
+
+/// A connection that offers the tools and the prompt, before anything has been said.
+priv fn open() -> mcp.Session fails { mcp.Error } {
+    let catalog = mcp.Catalog.new(tools: tools()?, prompts: .Static([mcp.Prompt {
+        name: "review",
+        title: .Some("Review this program with VeinBoard"),
+        description: .Some("Explains the program as flowcharts, shows them in the browser, and makes the changes you send back."),
+    }]))?
+    let config = mcp.Session.Config { instructions: .Some(ABOUT.clone()), ..mcp.Session.Config.new("veinboard", "0.1.0") }
+    mcp.Session.new(move config, move catalog)?
+}
+
+/// Deals with one event, leaving the reply queued in `session`.
+priv fn handle(mut session: mcp.Session, mut memory: Memory, move event: mcp.Event) needs { Board } {
+    match move event {
+        .CallTool(call) => {
+            let app = client(session, call.meta)
+            memory.name = app_name(app)
+            if call.name != "ask_for_review" {
+                let _ = session.reply_tool(call.id, answer(mut memory, call, app))
+                return
+            }
+            // Asking again takes the place of an earlier wait, which the app has given up on.
+            if memory.wait is .Some(w) { let _ = session.reply_tool(w.id, mcp.Tool.Result.text("A later call to ask_for_review took over.")) }
+            memory.wait = .None
+            match move ask_for_review(mut memory, call, app) {
+                .Answer(result) => { let _ = session.reply_tool(call.id, move result) },
+                .Hold => (),
+            }
+        }
+        .Cancelled { call, .. } => {
+            if memory.wait is .Some(w) && call == .Some(w.id) { stop_waiting(mut memory) }
+        }
+        .GetPrompt(request) => {
+            let _ = session.reply_prompt(request.id, mcp.Prompt.Result {
+                description: .Some("Review this program with VeinBoard"),
+                messages: [mcp.Prompt.Message { role: .User, content: .Text(HOW.clone()) }],
+            })
+        }
+        _ => ()
+    }
+}
+
+/// The app at the other end. Newer apps say who they are on every request, older ones once.
+priv fn client(session: mcp.Session, meta: mcp.RequestMetadata) -> Option<mcp.Implementation> {
+    if meta.client_info is .Some(c) { return .Some(c.clone()) }
+    match session.phase() {
+        .Initializing { client, .. } | .Ready { client, .. } => .Some(client.clone()),
+        .Uninitialized => .None,
+    }
+}
+
+priv fn tools() -> Vec<mcp.Tool> fails { mcp.Error } {
+    let looks = mcp.Tool.Annotations { read_only_hint: .Some(true), open_world_hint: .Some(false) }
+    [
+        mcp.Tool.new(
+            "list_parts",
+            "Start here. Lists the parts of the program that VeinBoard explains to people, says whether each is explained, out of date or not explained yet, and tells you what to do next.",
+            mcp.Schema.parse(LIST_PARTS)?,
+        ).with_title("List the parts").with_annotations(looks.clone()),
+        mcp.Tool.new(
+            "get_part",
+            "Gives you everything needed to explain one part of the program: the instructions, the code, the facts the explanation has to mention, and the JSON Schema of the chart to write. Use \"whole\" for the whole program.",
+            mcp.Schema.parse(GET_PART)?,
+        ).with_title("Get one part").with_annotations(looks.clone()),
+        mcp.Tool.new(
+            "submit_chart",
+            "Checks the chart you wrote for one part and saves it, so people can see it in VeinBoard. The reply says what to correct, or which part to explain next. Call get_part first. Replaces the part's earlier chart.",
+            mcp.Schema.parse(SUBMIT_CHART)?,
+        ).with_title("Send a finished chart").with_annotations(mcp.Tool.Annotations {
+            read_only_hint: .Some(false),
+            destructive_hint: .Some(true),
+            idempotent_hint: .Some(true),
+            open_world_hint: .Some(false),
+        }),
+        mcp.Tool.new(
+            "get_feedback",
+            "Tells you, without waiting, what the person reviewing the program wants changed in its code: every step they marked wrong and every comment they wrote. Call it before you change the code.",
+            mcp.Schema.parse(NOTHING)?,
+        ).with_title("Get the reviewer's feedback").with_annotations(looks.clone()),
+        mcp.Tool.new(
+            "ask_for_review",
+            "Opens the board in the browser of the person you are working with and waits until they send you something: changes to make, a part to explain, or that it looks right. This can take many minutes. Call it when the charts are up to date, and again after you have made changes.",
+            mcp.Schema.parse(NOTHING)?,
+        ).with_title("Show the board and wait for the review").with_annotations(looks.clone()),
+        mcp.Tool.new(
+            "answer_feedback",
+            "Puts your answer under one piece of feedback on the board: what the program does now, or a question. Call it for each piece of feedback after you have dealt with it.",
+            mcp.Schema.parse(ANSWER_FEEDBACK)?,
+        ).with_title("Answer a piece of feedback").with_annotations(mcp.Tool.Annotations {
+            read_only_hint: .Some(false),
+            destructive_hint: .Some(false),
+            idempotent_hint: .Some(false),
+            open_world_hint: .Some(false),
+        }),
+    ]
+}
+
+priv const LIST_PARTS: str = r#"{
+    "type": "object",
+    "properties": {
+        "search": {"type": "string", "description": "Only list parts whose name, file or description contains this. Leave it out to list them all."}
+    }
+}"#
+
+priv const GET_PART: str = r#"{
+    "type": "object",
+    "properties": {
+        "part": {"type": "string", "description": "\"whole\", or a name from list_parts, written exactly as it is there."}
+    },
+    "required": ["part"]
+}"#
+
+// The full rules come with get_part. This much stops an app from sending an empty chart.
+priv const SUBMIT_CHART: str = r#"{
+    "type": "object",
+    "properties": {
+        "part": {"type": "string", "description": "The part the chart explains, as given to get_part."},
+        "chart": {
+            "type": "object",
+            "description": "The whole chart, in the form get_part describes.",
+            "properties": {
+                "title": {"type": "string"},
+                "gist": {"type": "string"},
+                "steps": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": {"type": "string"},
+                            "title": {"type": "string"},
+                            "detail": {"type": "string"},
+                            "kind": {"type": "string", "enum": ["step", "question", "repeat", "end"]},
+                            "inside": {"type": "string"},
+                            "label": {"type": "string"},
+                            "covers": {"type": "array", "items": {"type": "string"}},
+                            "notes": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "kind": {"type": "string", "enum": ["uses", "sends", "stops", "crashes", "answer"]},
+                                        "text": {"type": "string"},
+                                        "about": {"type": "array", "items": {"type": "string"}}
+                                    },
+                                    "required": ["kind", "text"]
+                                }
+                            },
+                            "explain": {"type": "array", "items": {"type": "string"}},
+                            "opens": {"type": "string"}
+                        },
+                        "required": ["id", "title", "kind"]
+                    }
+                }
+            },
+            "required": ["title", "gist", "steps"]
+        },
+        "by": {"type": "string", "description": "Your name as people should see it, such as the model you are. Leave it out to use the name of the app."}
+    },
+    "required": ["part", "chart"]
+}"#
+
+priv const NOTHING: str = r#"{"type": "object", "properties": {}}"#
+
+priv const ANSWER_FEEDBACK: str = r#"{
+    "type": "object",
+    "properties": {
+        "id": {"type": "string", "description": "The id of the feedback, which starts with \"fb-\"."},
+        "status": {"type": "string", "enum": ["done", "question"], "description": "\"done\" when it is dealt with, \"question\" when you need to know more first."},
+        "reply": {"type": "string", "description": "One or two plain sentences without code: what the program does now, or your question."}
+    },
+    "required": ["id", "status", "reply"]
+}"#

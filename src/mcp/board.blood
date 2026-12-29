@@ -1,0 +1,62 @@
+/// What the MCP tools need from the rest of VeinBoard, in one place so tests can use a made-up program.
+namespace veinboard.mcp
+
+/// The reviewed program as it is right now, and the charts kept with it.
+pub service Board {
+    fn project() -> veinboard.Project fails { std.sys.IoError };
+    fn part(project: veinboard.Project, id: str) -> Option<veinboard.Part>;
+    /// `part` with real failure names where they can be found. Takes longer than `part`.
+    fn enrich(part: veinboard.Part) -> veinboard.Part;
+    fn fingerprint(part: veinboard.Part) -> str;
+    fn chart(part: str) -> Option<veinboard.SavedChart>;
+    fn accept(part: veinboard.Part, chart: veinboard.Chart, by: str) -> veinboard.worker.Accepted fails { std.sys.IoError };
+    /// "none", "sent" when an agent was already given all of it, or "new".
+    fn feedback() -> str;
+    fn findings(project: veinboard.Project) -> str;
+    fn warning() -> str;
+    /// Whether the reviewer sent something that no agent has read.
+    fn has_sent() -> bool;
+    /// What the reviewer sent, once.
+    fn take_sent(name: str) -> Option<veinboard.Sent> fails { std.sys.IoError };
+    /// Answers feedback. False when it is gone.
+    fn answer(id: str, by: str, state: str, text: str) -> bool fails { std.sys.IoError };
+    /// Shows the board to the person and returns its address.
+    fn show() -> Option<str>;
+    /// Tells the board that the agent `name` is here, and whether it waits.
+    fn report(name: str, waiting: bool);
+    fn now() -> u64;
+}
+
+/// The program in the folder `root`, read again on every call so edits are seen.
+pub layer Board.Folder(move root: str, move program: str): Board needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    fn project() -> veinboard.Project fails { std.sys.IoError } { veinboard.scan.project(root)? }
+    fn part(project: veinboard.Project, id: str) -> Option<veinboard.Part> { veinboard.facts.part(project, id) }
+    fn enrich(part: veinboard.Part) -> veinboard.Part { veinboard.facts.enrich(part, root) }
+    fn fingerprint(part: veinboard.Part) -> str { veinboard.facts.fingerprint(part) }
+    fn chart(part: str) -> Option<veinboard.SavedChart> { veinboard.store.load_chart(root, part) }
+    fn accept(part: veinboard.Part, chart: veinboard.Chart, by: str) -> veinboard.worker.Accepted fails { std.sys.IoError } {
+        veinboard.worker.accept(root, part, chart, by)?
+    }
+    fn feedback() -> str {
+        let review = veinboard.store.load_review(root)
+        let open = veinboard.store.open_items(review)
+        if open.is_empty() {
+            let asked = review.marks.any({ m => m.verdict == "again" }) || review.feedback.any({ f => f.state == "question" })
+            return if asked { "sent" } else { "none" }
+        }
+        let had = if veinboard.store.load_sent(root) is .Some(s) && s.taken_by != "" { s.items.clone() } else { [] }
+        if open.all({ id => had.contains(id) }) { "sent" } else { "new" }
+    }
+    fn findings(project: veinboard.Project) -> str { veinboard.store.findings(root, project, true) }
+    fn warning() -> str { veinboard.store.warning(root) }
+    fn has_sent() -> bool { if veinboard.store.load_sent(root) is .Some(s) { s.taken_by.is_empty() } else { false } }
+    fn take_sent(name: str) -> Option<veinboard.Sent> fails { std.sys.IoError } { veinboard.store.take_sent(root, name)? }
+    fn answer(id: str, by: str, state: str, text: str) -> bool fails { std.sys.IoError } { veinboard.store.answer_feedback(root, id, by, state, text)? }
+    fn show() -> Option<str> { veinboard.open.show(root, program) }
+    fn report(name: str, waiting: bool) {
+        let agent = veinboard.Agent { name: name.clone(), waiting, seen_ms: veinboard.worker.now_ms() }
+        // Only for show: the agent works without it.
+        let _ = try veinboard.store.save_agent(root, std.os.current_pid().to_u64(), agent)
+    }
+    fn now() -> u64 { veinboard.worker.now_ms() }
+}

@@ -1,0 +1,10 @@
+/veinboard
+/veinboard.exe
+*.pdb
+.veinboard/
+.claude/
+
+# What the end-to-end test leaves behind
+/tests/e2e/calls.txt
+/tests/e2e/prompt-*.txt
+__pycache__/

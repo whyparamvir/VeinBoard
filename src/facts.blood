@@ -1,0 +1,256 @@
+/// Works out what is certainly true about a piece of code, so an explanation can be checked.
+namespace veinboard.facts
+
+/// Most code, in bytes, that one chart explains in detail.
+const MOST_CODE: u64 = 60_000
+
+/// Past this many working lines, the chart of the whole program becomes an overview: it accounts for
+/// functions instead of lines, and each function's own chart has the lines.
+const MOST_LINES: u64 = 150
+
+/// Most functions an overview accounts for one by one.
+const MOST_FUNCS: u64 = 80
+
+/// The part called `id` ("whole" or a function id), or `.None` when there is no such function.
+pub fn part(project: veinboard.Project, id: str) -> Option<veinboard.Part> {
+    let index = index_of(project.funcs)
+    if id == "whole" { return whole(project, index) }
+    let .Some(i) = index.ids.lookup(id) else { return .None }
+    let called = callees(index, project.funcs, project.funcs[i])
+    let helpers: Vec<veinboard.Func> = []
+    for c in called { if c != i { helpers.push(outline(project.funcs[c])) } }
+    .Some(finish(id, [project.funcs[i].clone()], helpers, index, project.funcs))
+}
+
+priv fn whole(project: veinboard.Project, index: Index) -> Option<veinboard.Part> {
+    let queue: Vec<u64> = []
+    if index.ids.lookup(project.entry) is .Some(i) {
+        queue.push(i)
+    } else {
+        for i in 0..project.funcs.len() { if is_public(project.funcs[i]) { queue.push(i) } }
+    }
+    if queue.len() == 0 { return .None }
+    // Breadth first, so what is left out for size is what lies furthest from the start.
+    let seen: Set<u64> = Set.new()
+    for i in queue { let _ = seen.insert(i) }
+    let next: u64 = 0
+    while next < queue.len() {
+        for c in callees(index, project.funcs, project.funcs[queue[next]]) { if seen.insert(c) { queue.push(c) } }
+        next += 1
+    }
+    let funcs: Vec<veinboard.Func> = []
+    let helpers: Vec<veinboard.Func> = []
+    let size: u64 = 0
+    for i in queue {
+        let f = project.funcs[i]
+        let more = code_size(f)
+        if size + more < MOST_CODE && funcs.len() < MOST_FUNCS {
+            size += more
+            funcs.push(f.clone())
+        } else {
+            helpers.push(outline(f))
+        }
+    }
+    let all = finish("whole", funcs, helpers, index, project.funcs)
+    .Some(if all.covers.len() > MOST_LINES { overview(all) } else { all })
+}
+
+/// `part` seen from further away. What stays a must: each kind of thing the program does to the
+/// world outside, and every failure that reaches the function it starts in.
+priv fn overview(part: veinboard.Part) -> veinboard.Part {
+    let out = part.clone()
+    out.covers = [f.id.clone() for f in part.funcs]
+    let first = part.funcs[0].id
+    let seen: Set<str> = Set.new()
+    for i in 0..out.facts.len() {
+        let f = out.facts[i].clone()
+        if !f.must { continue }
+        out.facts[i].must = if f.kind == "uses" || f.kind == "sends" {
+            let from = std.text.rfind(f.text, "(") ?? 0
+            seen.insert("${f.kind} ${f.text[from..]}")
+        } else { f.func == first }
+    }
+    out
+}
+
+/// Whether `part` accounts for functions instead of lines.
+pub fn is_overview(part: veinboard.Part) -> bool {
+    part.id == "whole" && part.funcs.len() > 0 && part.covers.contains(part.funcs[0].id)
+}
+
+/// What people should know about a chart of `part` that can't show everything, or "".
+pub fn note(part: veinboard.Part) -> str {
+    if part.id != "whole" { return "" }
+    let left = part.helpers.len()
+    if !is_overview(part) && left == 0 { return "" }
+    let out = "This program is large, so this is an overview. Look inside a step, or open a part from the list, to check the details."
+    if left == 1 { out.push(" One smaller piece isn’t shown here.") }
+    if left > 1 { out.push(" $left smaller pieces aren’t shown here.") }
+    out
+}
+
+priv fn finish(id: str, funcs: Vec<veinboard.Func>, helpers: Vec<veinboard.Func>, index: Index, all: Vec<veinboard.Func>) -> veinboard.Part {
+    let covers: Vec<str> = []
+    for f in funcs { for line in working_lines(f) { covers.push("${f.id}:$line") } }
+    let facts = facts_of(funcs, all, index, Map.new())
+    veinboard.Part { id: id.clone(), funcs: funcs.clone(), helpers: helpers.clone(), covers, facts }
+}
+
+/// Bytes of code, counting line ends.
+priv fn code_size(f: veinboard.Func) -> u64 {
+    let size: u64 = 0
+    for l in f.source { size += l.len() + 1 }
+    size
+}
+
+/// A function without its code: enough to know what a call to it means.
+priv fn outline(f: veinboard.Func) -> veinboard.Func { veinboard.Func { source: [], ..f.clone() } }
+
+/// Blood treats a function without `priv` as public.
+priv fn is_public(f: veinboard.Func) -> bool {
+    if f.is_test { return false }
+    for line in f.source {
+        for word in line.trim().split(" ") {
+            if word == "priv" { return false }
+            if word == "fn" || word == "pub" { return true }
+        }
+    }
+    true
+}
+
+/// Lines of `f` that do something, as line numbers in its file. Blank lines, comments, the signature
+/// and lines with nothing but braces, `else` or `catch` don't.
+priv fn working_lines(f: veinboard.Func) -> Vec<u64> {
+    let code = read_code(f.source, f.line)
+    let out: Vec<u64> = []
+    for i in inside(code) {
+        let t = at(code, i)
+        let works = match kind_of(code, i) {
+            .Word => t != "else" && t != "catch",
+            .Number | .Quote => true,
+            .Mark => t != "," && t != ";" && t != "=>",
+            _ => false,
+        }
+        let line = line_of(code, i)
+        if works && (out.len() == 0 || out[out.len() - 1] != line) { out.push(line) }
+    }
+    out
+}
+
+/// `part` with real failure names where it can find them: in the list of signatures that comes with
+/// Blood, then from `blood show --sig`, which takes a second or more. Returns it unchanged when
+/// `blood` is missing or silent.
+pub fn enrich(part: veinboard.Part, root: str) -> veinboard.Part needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let names = library_calls(part)
+    if names.len() == 0 { return part.clone() }
+    let .Some(blood) = find_blood() else { return part.clone() }
+    let library = signatures(shipped_list(blood), names)
+    let argv: Vec<str> = [blood, "show", "--sig"]
+    for n in names { if !library.contains(n) { argv.push(n.clone()) } }
+    if argv.len() > 3 {
+        let folder = if root.ends_with(".blood") { std.path.parent(root) ?? "." } else { root.clone() }
+        // One name `blood` doesn't know makes it report an error, but it still answers for the others.
+        let ran = try veinboard.run.program(argv, "", folder, 20)
+        if ran is .Ok(r) && !r.timed_out {
+            for s in signatures(r.out, names).into_entries() { library.insert(s.0.clone(), s.1.clone()) }
+        }
+    }
+    with_signatures(part, library)
+}
+
+/// Every library signature, one on each line, as installed next to `blood`; "" when it isn't there.
+priv fn shipped_list(blood: str) -> str needs { std.sys.Fs } {
+    let bin = std.path.parent(blood) ?? "."
+    std.sys.Fs.read_text("$bin/../share/blood/skill/std.sig") ?? ""
+}
+
+/// The signatures of `names` among the lines of `printed`.
+priv fn signatures(printed: str, names: Vec<str>) -> Map<str, Sig> {
+    let out: Map<str, Sig> = Map.new()
+    let wanted: Set<str> = Set.new()
+    for n in names { let _ = wanted.insert(n.clone()) }
+    for line in printed.lines() {
+        let from = (line.find("fn ") ?? continue) + 3
+        let to = from
+        while to < line.len() && (is_word(line.byte(to)) || line.byte(to) == '.') { to += 1 }
+        let name = line[from..to].clone()
+        if wanted.contains(name) && !out.contains(name) { out.insert(name, read_sig(line)) }
+    }
+    out
+}
+
+priv fn find_blood() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if veinboard.run.find("blood") is .Some(path) { return .Some(path.clone()) }
+    for name in ["USERPROFILE", "HOME"] {
+        let home = std.sys.Env.var(name) ?? ""
+        if home.is_empty() { continue }
+        if veinboard.run.find("$home/.blood/bin/blood") is .Some(path) { return .Some(path.clone()) }
+    }
+    .None
+}
+
+/// Library functions in `part` whose signature would tell what a failure is called.
+priv fn library_calls(part: veinboard.Part) -> Vec<str> {
+    let out: Vec<str> = []
+    let size: u64 = 0
+    for f in part.funcs {
+        let code = read_code(f.source, f.line)
+        let locals = locals_in(code, read_sig(f.signature))
+        for i in inside(code) {
+            let t = at(code, i)
+            let end = i
+            if t == "?" && kind_of(code, i) == .Mark || t == "catch" && at(code, i + 1) == "{" {
+                end = before(i)
+            } else if t == "fail" && kind_of(code, i) == .Word {
+                end = value_end(code, i + 1)
+            } else {
+                continue
+            }
+            if call_ending(code, end) is .Some(c) {
+                let name = library_name(c, locals)
+                // Windows takes about 32,000 characters of arguments.
+                if name.is_empty() || out.contains(name) || size + name.len() > 20_000 { continue }
+                size += name.len() + 1
+                out.push(name)
+            }
+        }
+    }
+    out
+}
+
+/// `part` with its facts worded again, now knowing the signatures in `library`.
+priv fn with_signatures(part: veinboard.Part, library: Map<str, Sig>) -> veinboard.Part {
+    if library.len() == 0 { return part.clone() }
+    let funcs: Vec<veinboard.Func> = []
+    for f in part.funcs { funcs.push(f.clone()) }
+    for f in part.helpers { funcs.push(f.clone()) }
+    let index = index_of(funcs)
+    let old = facts_of(part.funcs, funcs, index, Map.new())
+    let new = facts_of(part.funcs, funcs, index, library)
+    let out = part.clone()
+    if new.len() != out.facts.len() || old.len() != new.len() { return out }
+    for i in 0..new.len() {
+        // `part` saw the whole project. Where it knew more than this part shows, its wording stays.
+        if old[i] == out.facts[i] && new[i].line == old[i].line { out.facts[i] = veinboard.Fact { id: old[i].id.clone(), ..new[i].clone() } }
+    }
+    out
+}
+
+/// Changes when any function in the part changes, or the signature of one it calls. Line endings
+/// don't count.
+pub fn fingerprint(part: veinboard.Part) -> str {
+    let all: Vec<str> = []
+    for f in part.funcs {
+        let text = "${f.id.len()}:${f.id}"
+        for l in f.source {
+            text.push(if l.ends_with("\r") { l[0..l.len() - 1].clone() } else { l.clone() })
+            text.push("\n")
+        }
+        all.push(text)
+    }
+    for f in part.helpers { all.push("${f.id.len()}:${f.id}${f.signature.replace("\r", "")}") }
+    all.sort()
+    let text = ""
+    for a in all { text.push("${a.len()}:$a") }
+    std.enc.hex_32(std.hash.blake3(text))
+}

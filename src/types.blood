@@ -1,0 +1,234 @@
+/// The data every part of VeinBoard shares. Field names are the JSON names in saved files, in the
+/// web API and in what an AI replies, so changing one changes all three.
+namespace veinboard
+
+/// One function or test found in the reviewed program.
+@derive(std.Json, Eq)
+pub struct Func {
+    /// "top3.totals". Members of a layer or impl include their owner: "app.Fs.Live.read".
+    pub id: str
+    pub name: str
+    /// Path inside the project, with forward slashes.
+    pub file: str
+    pub line: u64
+    pub end_line: u64
+    pub doc: str
+    /// The signature, from `fn` up to the body.
+    pub signature: str
+    /// The whole function as written, one entry per line, starting at `line`.
+    pub source: Vec<str>
+    pub is_test: bool
+}
+
+@derive(std.Json, Eq)
+pub struct Problem { pub file: str, pub line: u64, pub message: str }
+
+@derive(std.Json, Eq)
+pub struct Project {
+    /// Folder name, shown in the header.
+    pub name: str
+    pub files: Vec<str>
+    pub funcs: Vec<Func>
+    pub problems: Vec<Problem>
+    /// Id of the function a run starts in, or "" for a library.
+    pub entry: str
+}
+
+/// Something true about the code that an explanation has to deal with.
+@derive(std.Json, Eq)
+pub struct Fact {
+    /// "f1", "f2", ... unique within a `Part`.
+    pub id: str
+    /// "stops" a failure that leaves the function, "caught" a failure handled inside it,
+    /// "crash" a possible crash, "uses" reads something outside, "sends" writes something outside.
+    pub kind: str
+    pub func: str
+    pub line: u64
+    /// Plain description for the AI, such as "split_once can fail with NotFound".
+    pub text: str
+    /// When true, some note in the chart has to mention it.
+    pub must: bool
+}
+
+/// What one chart has to explain: the whole program, or one function of it.
+@derive(std.Json, Eq)
+pub struct Part {
+    /// "whole", or a function id.
+    pub id: str
+    /// The functions to explain in detail.
+    pub funcs: Vec<Func>
+    /// Signatures and docs of other functions in the project that these ones call.
+    pub helpers: Vec<Func>
+    /// References every chart must cover: "<func id>:<line>" for each line that does something, or
+    /// "<func id>" for each function when `veinboard.facts.is_overview`.
+    pub covers: Vec<str>
+    pub facts: Vec<Fact>
+}
+
+/// A short side note on a step.
+@derive(std.Json, Eq)
+pub struct Note {
+    /// "uses", "sends", "stops", "crashes" or "answer" (what happens on yes or no).
+    pub kind: str
+    pub text: str
+    /// Fact ids this note deals with.
+    @std.Json(default: true) pub about: Vec<str>
+}
+
+/// One box on the chart.
+@derive(std.Json, Eq)
+pub struct Step {
+    pub id: str
+    pub title: str
+    @std.Json(default: true) pub detail: str
+    /// "step", "question", "repeat" or "end".
+    pub kind: str
+    /// Id of the "repeat" step this one happens inside, or "".
+    @std.Json(default: true) pub inside: str
+    /// Label on the arrow into this step, such as "no", or "".
+    @std.Json(default: true) pub label: str
+    @std.Json(default: true) pub covers: Vec<str>
+    @std.Json(default: true) pub notes: Vec<Note>
+    /// One to three plain sentences.
+    @std.Json(default: true) pub explain: Vec<str>
+    /// Id of a function this step can be opened into, or "".
+    @std.Json(default: true) pub opens: str
+}
+
+@derive(std.Json, Eq)
+pub struct Chart {
+    pub title: str
+    pub gist: str
+    pub steps: Vec<Step>
+}
+
+/// Something the checker found wrong with a chart.
+@derive(std.Json, Eq)
+pub struct Issue {
+    /// "uncovered", "fact", "code" or "shape".
+    pub kind: str
+    /// Plain sentence for people. Holds no code.
+    pub text: str
+    /// Precise wording for the AI's next attempt.
+    pub fix: str
+}
+
+/// A chart on disk, with where it came from.
+@derive(std.Json, Eq)
+pub struct SavedChart {
+    pub part: str
+    /// `veinboard.scan.fingerprint` of the part when it was explained.
+    pub fingerprint: str
+    /// Which AI wrote it, as shown to people: "Claude Code", "llama3 on this computer".
+    pub by: str
+    pub chart: Chart
+    /// Problems still there after the last attempt.
+    pub issues: Vec<Issue>
+}
+
+/// Progress of one explanation, written by the worker and read by the board.
+@derive(std.Json, Eq)
+pub struct Job {
+    pub part: str
+    /// "working", "asked" when a connected coding agent is to do it, "done" or "failed".
+    pub state: str
+    /// Plain sentence, such as "Asking Claude Code" or "Your AI needs you to sign in again".
+    pub message: str
+    pub pid: u64
+    pub started_ms: u64
+}
+
+/// "right", "wrong" or "again" (the chart changed since) for one step.
+@derive(std.Json, Eq)
+pub struct Mark { pub part: str, pub step: str, pub title: str, pub verdict: str }
+
+/// One piece of feedback on one or more steps.
+@derive(std.Json, Eq)
+pub struct Feedback {
+    pub id: str
+    pub part: str
+    pub steps: Vec<str>
+    pub titles: Vec<str>
+    pub text: str
+    /// "" while something should change, "done" when the coding agent says it has dealt with it,
+    /// "question" when the agent needs to know more first.
+    @std.Json(omit_empty) pub state: str = ""
+    /// What the agent and the reviewer said about it since, oldest first.
+    @std.Json(omit_empty) pub talk: Vec<Said> = []
+}
+
+/// One turn in the talk about a piece of feedback. `by` is the agent's name, or "" for the reviewer.
+@derive(std.Json, Eq)
+pub struct Said { pub by: str, pub text: str }
+
+/// What the reviewer last sent to the coding agent. The feedback itself stays in the review, so the
+/// agent always reads it as it is now.
+@derive(std.Json, Eq)
+pub struct Sent {
+    /// Counts up, so that each sending can be told from the one before.
+    pub number: u64
+    /// "feedback", "right" when the reviewer found nothing to change, or "" when only `explain` counts.
+    pub what: str
+    /// Parts the reviewer wants explained.
+    pub explain: Vec<str>
+    /// What was still open when it was sent: feedback ids, and "<part>/<step>" for steps marked wrong.
+    pub items: Vec<str>
+    /// Name of the agent that has read it, or "".
+    pub taken_by: str
+}
+
+/// A coding agent connected through MCP, as it last reported itself.
+@derive(std.Json, Eq)
+pub struct Agent {
+    /// Shown to people: "Claude Code".
+    pub name: str
+    /// True while it waits for the reviewer to send something.
+    pub waiting: bool
+    pub seen_ms: u64
+}
+
+@derive(std.Json, Eq)
+pub struct Review { pub marks: Vec<Mark>, pub feedback: Vec<Feedback> }
+
+/// How to reach the AI the person chose. Never holds a key.
+@derive(std.Json, Eq)
+pub struct Settings {
+    /// "cli", "api", "mcp", or "" when nothing is chosen yet.
+    pub kind: str
+    /// Preset id such as "claude", "codex", "ollama", or "custom".
+    pub preset: str
+    /// Shown to people.
+    pub label: str
+    /// For "cli": program and arguments. The prompt goes to its standard input.
+    @std.Json(default: true) pub command: Vec<str>
+    /// For "api": "openai" (any OpenAI-compatible server) or "anthropic".
+    @std.Json(default: true) pub style: str
+    @std.Json(default: true) pub base_url: str
+    @std.Json(default: true) pub model: str
+    /// Name of the environment variable that holds the key, or "" when none is needed.
+    @std.Json(default: true) pub key_env: str
+    pub timeout_s: u64
+}
+
+/// Why an AI could not answer, in words a person can act on.
+@derive(std.Json, Eq, Show)
+pub struct AiError { pub message: str }
+
+/// The question put to an AI.
+@derive(std.Json, Eq)
+pub struct Ask {
+    pub system: str
+    pub prompt: str
+    /// JSON Schema of the reply, for AIs that can enforce one.
+    pub schema: str
+}
+
+test "a step from an AI may leave out optional fields" {
+    let s = std.json.decode<Step>(r#"{"id":"s1","title":"Read the file","kind":"step"}"#)?
+    assert s.covers.len() == 0 && s.opens == "" && s.notes.len() == 0
+}
+
+test "a chart survives a round trip" {
+    let c = Chart { title: "T", gist: "G", steps: [Step { id: "s1", title: "Go", detail: "", kind: "end", inside: "", label: "", covers: ["a:1"], notes: [Note { kind: "stops", text: "no comma: stops", about: ["f1"] }], explain: [], opens: "" }] }
+    assert std.json.decode<Chart>(std.json.encode(c))? == c
+}

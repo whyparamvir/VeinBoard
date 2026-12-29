@@ -1,0 +1,82 @@
+/// Sending, answering and agents, on a made-up disk.
+namespace veinboard.store
+
+test "what is sent is handed out once, with everything not read yet" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p")?
+        save_chart("/p", saved("shop.pay", ["Read", "Pay"]))?
+        assert take_sent("/p", "Claude Code")? is .None
+        let f = add_feedback("/p", "shop.pay", ["s2"], "Round up.")?
+        set_marks("/p", "shop.pay", ["s1"], "wrong")?
+        save_job("/p", veinboard.Job { part: "shop.pay", state: "asked", message: "", pid: 0, started_ms: 1 })?
+        send_explain("/p", "shop.pay")?
+        assert send_review("/p")?.items == [f.id.clone(), "shop.pay/s1"]
+        let got = take_sent("/p", "Claude Code")? ?? fail std.NotFound {}
+        assert got.what == "feedback" && got.explain == ["shop.pay"] && got.number == 2
+        assert load_job("/p", "shop.pay") is .Some(j) && j.message == "Claude Code is explaining this"
+        assert take_sent("/p", "Codex")? is .None
+        // Nothing new was written, so everything open was sent.
+        assert load_sent("/p") is .Some(s) && s.items == open_items(load_review("/p"))
+    }
+}
+
+test "answered feedback is closed until the reviewer replies" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p")?
+        save_chart("/p", saved("shop.pay", ["Read", "Pay"]))?
+        let f = add_feedback("/p", "shop.pay", ["s2"], "Round up.")?
+        let _ = send_review("/p")?
+        assert answer_feedback("/p", f.id, "Codex", "done", " It rounds up now. ")?
+        assert open_items(load_review("/p")).is_empty()
+        assert findings("/p", shop()) == "Nothing to change yet."
+        assert send_review("/p")?.what == "right"
+        assert reply_feedback("/p", f.id, "Only for whole amounts.")?
+        let sent = load_sent("/p") ?? fail std.NotFound {}
+        assert open_items(load_review("/p")) == [f.id.clone()] && !sent.items.contains(f.id)
+        let text = findings("/p", shop(), true)
+        assert text.contains("Feedback ${f.id}, about \"Pay\":\n  > Round up.\n  Codex then said:\n  > It rounds up now.\n  The reviewer then said:\n  > Only for whole amounts.\n")
+        assert !findings("/p", shop()).contains(f.id)
+        assert answer_feedback("/p", f.id, "Codex", "question", "Which ones?")?
+        assert findings("/p", shop()).contains("hasn't answered that yet")
+        // The talk moves along when the chart changes.
+        save_chart("/p", saved("shop.pay", ["Pay"]))?
+        assert load_review("/p").feedback[0].talk.len() == 3 && load_review("/p").feedback[0].state == "question"
+        assert !answer_feedback("/p", "fb-gone", "Codex", "done", "x")?
+        assert (try answer_feedback("/p", f.id, "Codex", "fixed", "x")) is .Err(std.sys.IoError { kind: .Invalid, .. })
+        assert (try reply_feedback("/p", f.id, "  ")) is .Err(std.sys.IoError { kind: .Invalid, .. })
+        assert warning("/p") == ""
+    }
+}
+
+test "a request to explain can be taken back until it is read" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p")?
+        send_explain("/p", "whole")?
+        unsend_explain("/p", "whole")?
+        assert take_sent("/p", "Codex")? is .None
+        send_explain("/p", "whole")?
+        let got = take_sent("/p", "Codex")? ?? fail std.NotFound {}
+        assert got.explain == ["whole"] && got.what == ""
+    }
+}
+
+test "the board hears of the agent that waits, and of none that is gone" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p")?
+        assert load_agent("/p", 1_000) is .None
+        save_agent("/p", 1, veinboard.Agent { name: "Codex", waiting: true, seen_ms: 1_000 })?
+        save_agent("/p", 2, veinboard.Agent { name: "Claude Code", waiting: false, seen_ms: 5_000 })?
+        assert load_agent("/p", 6_000) is .Some(a) && a.name == "Codex" && a.waiting
+        assert load_agent("/p", 14_000) is .Some(b) && b.name == "Claude Code" && !b.waiting && is_here(b, 14_000)
+        assert load_agent("/p", 60_000) is .Some(c) && !is_here(c, 60_000)
+        assert load_agent("/p", 90_000_000) is .None && std.sys.Fs.list("/p/.veinboard/jobs/live")?.is_empty()
+    }
+}
+
+test "feedback saved before answers existed still loads" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p/.veinboard")?
+        std.sys.write_text("/p/.veinboard/review.json", r#"{"marks":[],"feedback":[{"id":"fb-1","part":"whole","steps":["s1"],"titles":["Go"],"text":"Stop."}]}"#)?
+        assert load_review("/p").feedback[0].state == "" && warning("/p") == ""
+    }
+}

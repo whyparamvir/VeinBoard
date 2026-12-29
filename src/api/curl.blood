@@ -1,0 +1,139 @@
+/// What `curl` is asked to do, and what it says back. Everything goes in through its standard
+/// input, so a key or someone's code never shows up in the list of running programs.
+namespace veinboard.api
+
+priv struct Request {
+    url: str
+    /// "Name: value".
+    headers: Vec<str>
+    /// "" to only read.
+    body: str
+    seconds: u64
+}
+
+priv struct Reply { status: u64, body: str }
+
+/// Where a server is.
+@derive(Copy, Eq)
+priv struct Address {
+    /// On this computer.
+    local: bool
+    /// Reached over https.
+    secure: bool
+}
+
+/// Checks a server's address, and refuses one that would carry code and a key unprotected.
+priv fn check_address(name: str, base: str) -> Address fails { veinboard.AiError } {
+    let wrong = veinboard.AiError { message: "The web address for $name doesn't look right. Correct it in the AI settings, then try again." }
+    if base.is_empty() { fail veinboard.AiError { message: "$name has no web address yet. Add it in the AI settings, then try again." } }
+    for b in std.bytes.of_str(base) {
+        // `@`, `?` and `#` can make an address lead somewhere else than it seems to.
+        if b <= ' ' || b > '~' || b == '"' || b == '\\' || b == '@' || b == '?' || b == '#' { fail wrong }
+    }
+    let low = std.text.ascii_lower_str(base)
+    let secure = low.starts_with("https://")
+    if !secure && !low.starts_with("http://") { fail wrong }
+    let host = host_of(low) ?? fail wrong
+    let local = host == "localhost" || host == "127.0.0.1" || host == "[::1]"
+    if !secure && !local {
+        fail veinboard.AiError { message: "The web address for $name isn't protected, so others could read your code on the way. Use one that starts with https://, or an AI on this computer." }
+    }
+    Address { local, secure }
+}
+
+/// The host in "scheme://host:port/path", or `.None` when that part is malformed.
+priv fn host_of(address: str) -> Option<str> {
+    let rest = address[(address.find("://") ?? return .None) + 3..]
+    let place = rest[..rest.find("/") ?? rest.len()]
+    let end = if place.starts_with("[") { (place.find("]") ?? return .None) + 1 } else { place.find(":") ?? place.len() }
+    let host = place[..end]
+    let port = place[end..]
+    if host.is_empty() { return .None }
+    if !port.is_empty() {
+        if !port.starts_with(":") || port.len() == 1 { return .None }
+        for b in std.bytes.of_str(port[1..]) {
+            if !std.text.is_ascii_digit(b) { return .None }
+        }
+    }
+    .Some(host.clone())
+}
+
+/// Refuses a key that holds anything a key never does. A line break in one could add headers.
+priv fn check_key(name: str, key: str) fails { veinboard.AiError } {
+    for b in std.bytes.of_str(key) {
+        if b <= ' ' || b > '~' {
+            fail veinboard.AiError { message: "The API key for $name has a space, a line break or another character that doesn't belong in a key. Copy it again, then try again." }
+        }
+    }
+}
+
+/// `r` in the format of curl's config file.
+priv fn config(r: Request, address: Address) -> str {
+    let out = std.bytes.Bytes.with_capacity(r.body.len() + r.body.len() / 8 + 1024)
+    // `globoff` keeps curl from giving brackets in the address a meaning of their own.
+    out.push_str("silent\nshow-error\ngloboff\nconnect-timeout = 10\nmax-time = ")
+    out.push_u64(r.seconds)
+    out.push_str(if address.secure { "\nproto = \"=https\"\n" } else { "\nproto = \"=http\"\n" })
+    // A proxy would take what is meant for this computer somewhere else.
+    if address.local { out.push_str("noproxy = \"*\"\n") }
+    push_option(mut out, "url", r.url)
+    for h in r.headers { push_option(mut out, "header", h) }
+    if !r.body.is_empty() { push_option(mut out, "data-binary", r.body) }
+    push_option(mut out, "write-out", "\n%{http_code}")
+    out.to_str() ?? ""
+}
+
+/// Adds `name = "value"`, with the escapes curl knows inside quotes.
+priv fn push_option(mut out: std.bytes.Bytes, name: str, value: str) {
+    out.push_str(name)
+    out.push_str(" = \"")
+    for b in std.bytes.of_str(value) {
+        match b {
+            '\\' => out.push_str("\\\\")
+            '"' => out.push_str("\\\"")
+            '\n' => out.push_str("\\n")
+            '\r' => out.push_str("\\r")
+            '\t' => out.push_str("\\t")
+            _ => out.push_byte(b)
+        }
+    }
+    out.push_str("\"\n")
+}
+
+/// Splits what curl printed into the reply and the HTTP status on its last line.
+priv fn split_reply(out: str) -> Option<Reply> {
+    let text = out.trim_end()
+    let at = std.text.rfind(text, "\n") ?? return .None
+    let status = std.text.parse_u64(text[at + 1..]) ?? return .None
+    .Some(Reply { status, body: text[..at].clone() })
+}
+
+/// Sends `r` and waits for the reply, whatever its status.
+priv fn send(s: Server, r: Request) -> Reply needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { veinboard.AiError } {
+    // `-q` has to come first: it keeps curl from reading the person's own curl settings.
+    let argv: Vec<str> = [curl_path(), "-q", "--config", "-"]
+    // curl ends itself in time and says why. The spare seconds are for when it doesn't.
+    let ran = veinboard.run.program(argv, config(r, s.address), "", r.seconds + 10) catch {
+        std.sys.IoError { kind, .. } => fail no_curl(kind is .NotFound),
+    }
+    if ran.timed_out { fail too_slow(s.name, r.seconds) }
+    if ran.code != 0 { fail curl_trouble(s, ran.code, ran.err, r.seconds) }
+    split_reply(ran.out) ?? fail unreadable(s)
+}
+
+/// The copy of curl that comes with Windows, or the first one on `PATH`.
+priv fn curl_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.os.target() is .Windows {
+        let root = std.sys.Env.var("SystemRoot") ?? "C:\\Windows"
+        let own = "$root\\System32\\curl.exe"
+        if std.sys.Fs.exists(own) ?? false { return own }
+    }
+    "curl"
+}
+
+/// Waits about two seconds. `ask` may run programs but has no clock, so a program does the waiting.
+priv fn pause() needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let argv: Vec<str> = if std.os.target() is .Windows { ["ping", "-n", "3", "127.0.0.1"] } else { ["sleep", "2"] }
+    // Without that program the question is sent again right away, which can still work.
+    let _ = veinboard.run.program(argv, "", "", 10) catch { std.sys.IoError { .. } => return }
+}

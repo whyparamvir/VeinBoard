@@ -1,0 +1,273 @@
+/// Blood code as words, numbers and marks. Comments and the wording of strings are left out, so a
+/// question mark in a message is never mistaken for a failure. Code inside `${...}` is kept.
+namespace veinboard.facts
+
+@derive(Copy, Eq)
+priv enum Kind { Word, Number, Mark, Open, Close, Quote, Unquote }
+
+priv struct Token {
+    kind: Kind
+    text: str
+    line: u64
+    /// Where it is in `Code.text`.
+    from: u64
+    to: u64
+    /// First on its line.
+    first: bool
+    /// Follows a space.
+    spaced: bool
+    /// The bracket or quote that goes with this one; itself when there is none.
+    mate: u64
+}
+
+priv struct Code {
+    text: str
+    tokens: Vec<Token>
+    /// The braces around the body. Equal when there is no body.
+    open: u64
+    close: u64
+}
+
+/// `source` split up, its first line being `line`.
+priv fn read_code(source: Vec<str>, line: u64) -> Code {
+    let text = ""
+    for s in source {
+        text.push(s)
+        text.push("\n")
+    }
+    let tokens = split(text, line)
+    let code = Code { text, tokens, open: 0, close: 0 }
+    let open = body_open(code)
+    code.open = open
+    code.close = mate(code, open)
+    code
+}
+
+priv fn split(text: str, line: u64) -> Vec<Token> {
+    let out: Vec<Token> = []
+    // Brackets and quotes still waiting for their other half.
+    let open: Vec<u64> = []
+    let size = text.len()
+    let at: u64 = 0
+    let row = line
+    let first = true
+    let spaced = false
+    while at < size {
+        if open.len() > 0 && out[open[open.len() - 1]].kind == .Quote {
+            let q = open[open.len() - 1]
+            let stop = string_stop(text, at, out[q].text)
+            for i in at..stop { if text.byte(i) == '\n' { row += 1 } }
+            if stop >= size { break }
+            if text.byte(stop) == '$' {
+                open.push(out.len())
+                out.push(Token { kind: .Open, text: "$${", line: row, from: stop, to: stop + 2, first: false, spaced: false, mate: out.len() })
+                at = stop + 2
+            } else {
+                let to = stop + closing(out[q].text).len()
+                out[q].mate = out.len()
+                out.push(Token { kind: .Unquote, text: "\"", line: row, from: stop, to, first: false, spaced: false, mate: q })
+                open.truncate(open.len() - 1)
+                at = to
+            }
+            spaced = false
+            first = false
+            continue
+        }
+        let c = text.byte(at)
+        if c == '\n' {
+            row += 1
+            first = true
+            spaced = true
+            at += 1
+            continue
+        }
+        if c == ' ' || c == '\t' || c == '\r' {
+            spaced = true
+            at += 1
+            continue
+        }
+        if c == '/' && byte_at(text, at + 1) == '/' {
+            while at < size && text.byte(at) != '\n' { at += 1 }
+            continue
+        }
+        let quote = quote_at(text, at)
+        let kind: Kind = .Mark
+        let to = at + 1
+        let from = at
+        if quote > 0 {
+            kind = .Quote
+            to = at + quote
+        } else if c == '\'' {
+            kind = .Number
+            to = if byte_at(text, at + 1) == '\\' { at + 3 } else { at + 2 }
+            while to < size && text.byte(to) != '\'' && text.byte(to) != '\n' { to += 1 }
+            to = std.num.min(to + 1, size)
+        } else if is_digit(c) {
+            kind = .Number
+            while to < size && (is_word(text.byte(to)) || (text.byte(to) == '.' && is_digit(byte_at(text, to + 1)) && !(out.len() > 0 && out[out.len() - 1].text == "."))) { to += 1 }
+        } else if is_word(c) {
+            kind = .Word
+            // `r#name` is `name`.
+            if c == 'r' && byte_at(text, at + 1) == '#' && is_word(byte_at(text, at + 2)) {
+                from = at + 2
+                to = at + 3
+            }
+            while to < size && is_word(text.byte(to)) { to += 1 }
+        } else if c == '(' || c == '[' || c == '{' {
+            kind = .Open
+        } else if c == ')' || c == ']' || c == '}' {
+            kind = .Close
+        } else {
+            to = at + mark_len(text, at)
+        }
+        let here = out.len()
+        let other = here
+        if kind == .Close && open.len() > 0 {
+            other = open[open.len() - 1]
+            out[other].mate = here
+            open.truncate(open.len() - 1)
+        }
+        if kind == .Open || kind == .Quote { open.push(here) }
+        out.push(Token { kind, text: text[from..to].clone(), line: row, from: at, to, first, spaced, mate: other })
+        first = false
+        spaced = false
+        at = to
+    }
+    out
+}
+
+priv fn byte_at(text: str, i: u64) -> u8 { if i < text.len() { text.byte(i) } else { 0 } }
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// Bytes above 127 belong to letters, so a slice never cuts one in half.
+priv fn is_word(c: u8) -> bool {
+    is_digit(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c >= 128
+}
+
+/// Length of the opening quote at `at` with its prefix (`"`, `"""`, `b"`, `r"`, `r#"`), or 0.
+priv fn quote_at(text: str, at: u64) -> u64 {
+    let c = text.byte(at)
+    let i = at
+    if c == 'b' {
+        i += 1
+    } else if c == 'r' {
+        i += 1
+        while byte_at(text, i) == '#' { i += 1 }
+    }
+    if byte_at(text, i) != '"' { return 0 }
+    if c == '"' && byte_at(text, i + 1) == '"' && byte_at(text, i + 2) == '"' { return 3 }
+    i + 1 - at
+}
+
+/// What ends a string opened by `quote`.
+priv fn closing(quote: str) -> str {
+    if quote == "\"\"\"" { return "\"\"\"" }
+    let end = "\""
+    for i in 0..quote.len() { if quote.byte(i) == '#' { end.push("#") } }
+    end
+}
+
+/// Where the string text from `at` stops: at its closing quote or at a `${`.
+priv fn string_stop(text: str, at: u64, quote: str) -> u64 {
+    let end = closing(quote)
+    let raw = quote.starts_with("r")
+    let bytes = quote.starts_with("b")
+    let i = at
+    while i < text.len() {
+        let c = text.byte(i)
+        if !raw && c == '\\' {
+            i += 2
+            continue
+        }
+        if !raw && !bytes && c == '$' {
+            if byte_at(text, i + 1) == '{' { return i }
+            if byte_at(text, i + 1) == '$' {
+                i += 2
+                continue
+            }
+        }
+        if c == '"' && has_at(text, i, end) { return i }
+        i += 1
+    }
+    text.len()
+}
+
+priv fn has_at(text: str, at: u64, part: str) -> bool {
+    if at + part.len() > text.len() { return false }
+    for i in 0..part.len() { if text.byte(at + i) != part.byte(i) { return false } }
+    true
+}
+
+priv fn mark_len(text: str, at: u64) -> u64 {
+    for m in ["..=", "<<=", ">>="] { if has_at(text, at, m) { return 3 } }
+    for m in ["??", "->", "=>", "==", "!=", "<=", ">=", "&&", "||", "+=", "-=", "*=", "/=", "%=", "|=", "&=", "^=", ".."] {
+        if has_at(text, at, m) { return 2 }
+    }
+    1
+}
+
+/// The token's text, or "" past either end.
+priv fn at(code: Code, i: u64) -> view str {
+    if i < code.tokens.len() { code.tokens[i].text } else { "" }
+}
+
+priv fn kind_of(code: Code, i: u64) -> Kind {
+    if i < code.tokens.len() { code.tokens[i].kind } else { .Mark }
+}
+
+priv fn mate(code: Code, i: u64) -> u64 { if i < code.tokens.len() { code.tokens[i].mate } else { i } }
+
+priv fn line_of(code: Code, i: u64) -> u64 { if i < code.tokens.len() { code.tokens[i].line } else { 0 } }
+
+priv fn is_first(code: Code, i: u64) -> bool { i < code.tokens.len() && code.tokens[i].first }
+
+/// Touches the token before it.
+priv fn is_tight(code: Code, i: u64) -> bool { i < code.tokens.len() && !code.tokens[i].spaced }
+
+/// The token before `i`. Past the start it's a place no token has, which every reader answers with
+/// an empty text.
+priv fn before(i: u64) -> u64 { if i == 0 { std.u64.MAX } else { i - 1 } }
+
+/// The brace that opens the body: the first one that doesn't belong to the signature. When there is
+/// no body it's the end of the code.
+priv fn body_open(code: Code) -> u64 {
+    let size = code.tokens.len()
+    let i: u64 = 0
+    // Attributes come first, and may hold braces.
+    while i < size && !(kind_of(code, i) == .Word && (at(code, i) == "fn" || at(code, i) == "test")) {
+        i = if kind_of(code, i) == .Open { std.num.max(mate(code, i), i) + 1 } else { i + 1 }
+    }
+    while i < size {
+        let k = kind_of(code, i)
+        if k == .Open || k == .Quote {
+            let clause = match at(code, before(i)) { "needs" | "fails" | "from" | "ensures" => true, _ => false }
+            if at(code, i) == "{" && !clause { return i }
+            i = std.num.max(mate(code, i), i) + 1
+        } else {
+            i += 1
+        }
+    }
+    size
+}
+
+/// The code from token `a` to token `b` on one line without comments, cut short when it's long.
+priv fn shown(code: Code, a: u64, b: u64, most: u64) -> str {
+    let out = ""
+    let i = a
+    while i <= b && i < code.tokens.len() {
+        let t = code.tokens[i]
+        if t.spaced && !out.is_empty() { out.push(" ") }
+        let last = if t.kind == .Quote { std.num.max(t.mate, i) } else { i }
+        let piece = code.text[t.from..code.tokens[last].to].clone()
+        out.push(piece.replace("\n", " "))
+        i = last + 1
+    }
+    shorten(out, most)
+}
+
+priv fn shorten(s: str, most: u64) -> str {
+    if s.len() <= most { return s.clone() }
+    let cut = s[0..s.floor_char_boundary(most)]
+    "$cut..."
+}

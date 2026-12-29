@@ -1,0 +1,58 @@
+/// Compares a chart with the facts of the code it claims to explain.
+namespace veinboard.check
+
+/// Everything wrong with `chart`, most serious first. Empty means it passed.
+pub fn chart(chart: veinboard.Chart, part: veinboard.Part) -> Vec<veinboard.Issue> {
+    if part.funcs.is_empty() && part.covers.is_empty() {
+        return [issue("uncovered", "There was nothing to compare this explanation with, so nobody has checked it.", "The part \"${part.id}\" holds no code, so there is nothing to explain or check.")]
+    }
+    if chart.steps.is_empty() {
+        return [issue("shape", "This explanation has no steps.", "\"steps\" is empty. Explain the program in steps, and cover every reference you were given.")]
+    }
+    let words = vocabulary(part)
+    let coverage = measure(chart, part)
+    let out = shape(chart, part, coverage, words)
+    out.append_move(uncovered(part, coverage))
+    out.append_move(crowding(chart, part, coverage))
+    out.append_move(missing_facts(chart, part))
+    out.append_move(stretched_notes(chart, part, coverage))
+    out.append_move(wording(chart, words))
+    out
+}
+
+priv fn issue(kind: str, text: str, fix: str) -> veinboard.Issue {
+    veinboard.Issue { kind: kind.clone(), text: text.clone(), fix: fix.clone() }
+}
+
+/// How `fix` names a step: by id, or by position when the id is no use.
+priv fn step_name(chart: veinboard.Chart, at: u64) -> str {
+    let id = chart.steps[at].id
+    if is_blank(id) { "step number ${at + 1}" } else { "step \"$id\"" }
+}
+
+/// True when there is no letter or digit to read. Letters outside ASCII count.
+priv fn is_blank(text: str) -> bool {
+    for c in text.chars() {
+        if c < 128 {
+            if std.text.is_ascii_alnum(c.to_u8()) { return false }
+        } else if c >= 0xC0 && !(c >= 0x2000 && c < 0x2C00) && !(c >= 0x3000 && c < 0x3040) && c != 0xFEFF {
+            return false
+        }
+    }
+    true
+}
+
+priv fn last_line(f: veinboard.Func) -> u64 {
+    if f.source.is_empty() { return std.num.max(f.line, f.end_line) }
+    std.num.max(f.end_line, f.line + f.source.len() - 1)
+}
+
+/// The text of one line of the program, trimmed, or "" when the part doesn't hold it.
+priv fn source_at(part: veinboard.Part, func: str, line: u64) -> str {
+    for f in part.funcs {
+        if f.id == func && line >= f.line && line - f.line < f.source.len() {
+            return f.source[line - f.line].trim()
+        }
+    }
+    ""
+}

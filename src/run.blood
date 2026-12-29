@@ -1,0 +1,154 @@
+/// Runs another program with text on its standard input and a time limit that really ends it,
+/// including anything that program started.
+namespace veinboard.run
+
+/// The longest a program may run, whatever a settings file asks for.
+const MAX_SECONDS: u64 = 86400
+
+pub struct Ran {
+    /// Exit code, or 255 when it was killed or ended oddly.
+    pub code: u64
+    pub out: str
+    pub err: str
+    pub timed_out: bool
+}
+
+/// The file a bare program name stands for: the first match on `PATH`, trying `.exe`, `.com`, `.cmd`
+/// and `.bat` on Windows. A name that already holds a slash is used as it is when it exists.
+/// Relative `PATH` entries are skipped, so a file in the reviewed project can't pose as a tool.
+pub fn find(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.os.target() is .Windows { find_windows(name) } else { std.sys.which(name, .BinaryOnly) }
+}
+
+/// `find` by Windows rules. npm installs its programs as `.cmd` files, next to a file of the same
+/// name without an ending that Windows can't run.
+priv fn find_windows(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if name.is_empty() { return .None }
+    let ends: Vec<str> = if has_ending(name) { [""] } else { [".exe", ".com", ".cmd", ".bat"] }
+    if name.contains("/") || name.contains("\\") {
+        for e in ends {
+            let whole = "$name$e"
+            if std.sys.Fs.exists(whole) ?? false { return .Some(whole) }
+        }
+        return .None
+    }
+    let path = std.sys.Env.var("PATH") ?? (std.sys.Env.var("Path") ?? "")
+    for entry in path.split(";") {
+        let dir = entry.trim().replace("\"", "")
+        if !is_absolute_windows(dir) { continue }
+        let gap = if dir.ends_with("\\") || dir.ends_with("/") { "" } else { "\\" }
+        for e in ends {
+            let whole = "$dir$gap$name$e"
+            if std.sys.Fs.exists(whole) ?? false { return .Some(whole) }
+        }
+    }
+    .None
+}
+
+/// "C:\tools" or "\\server\tools", but not "tools", "." or "C:tools".
+priv fn is_absolute_windows(dir: str) -> bool {
+    dir.starts_with("\\\\") || (dir.len() >= 3 && dir.byte(1) == ':' && (dir.byte(2) == '\\' || dir.byte(2) == '/'))
+}
+
+priv fn has_ending(name: str) -> bool {
+    let low = std.text.ascii_lower_str(name)
+    low.ends_with(".exe") || low.ends_with(".cmd") || low.ends_with(".bat") || low.ends_with(".com")
+}
+
+/// One argument quoted for `cmd.exe`. `.None` when it holds something `cmd.exe` would act on, since
+/// nothing VeinBoard passes needs those characters.
+pub fn cmd_quote(arg: str) -> Option<str> {
+    for bad in ["\"", "%", "!", "\n", "\r", "^", "&", "|", "<", ">", "\0"] {
+        if arg.contains(bad) { return .None }
+    }
+    // The program behind the `.cmd` file reads `\"` as a quote, so backslashes before ours are doubled.
+    let slashes = ""
+    let end = arg.len()
+    while end > 0 && arg.byte(end - 1) == '\\' {
+        slashes.push("\\")
+        end -= 1
+    }
+    .Some("\"$arg$slashes\"")
+}
+
+/// Runs `argv`, writes `input` to it, and waits at most `timeout_s` seconds.
+pub fn program(argv: Vec<str>, input: str, cwd: str, timeout_s: u64) -> Ran needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    program_with(argv, input, cwd, timeout_s, [])?
+}
+
+/// `program`, adding `extra` (`KEY=VALUE`) to the environment.
+pub fn program_with(argv: Vec<str>, input: str, cwd: str, timeout_s: u64, extra: Vec<str>) -> Ran needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    program_hiding(argv, input, cwd, timeout_s, extra, [])?
+}
+
+/// `program_with`, keeping the variables named in `hide` from the program. A name ending in `*`
+/// stands for every variable that starts that way.
+pub fn program_hiding(argv: Vec<str>, input: str, cwd: str, timeout_s: u64, extra: Vec<str>, hide: Vec<str>) -> Ran needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let name = if argv.len() == 0 { "" } else { argv[0].clone() }
+    let file = find(name) ?? fail std.sys.io(std.sys.IoKind.NotFound, name)
+    let low = std.text.ascii_lower_str(file)
+    let cmd = std.sys.command(file)
+    if low.ends_with(".cmd") || low.ends_with(".bat") {
+        let line = cmd_quote(file) ?? fail std.sys.io(std.sys.IoKind.Invalid, file)
+        for i in 1..argv.len() {
+            line.push(" ")
+            line.push(cmd_quote(argv[i]) ?? fail std.sys.io(std.sys.IoKind.Invalid, argv[i]))
+        }
+        cmd = std.sys.Command.win_shell(std.sys.Env.var("ComSpec") ?? "C:\\Windows\\System32\\cmd.exe", line)
+    } else {
+        for i in 1..argv.len() { std.sys.arg(mut cmd, argv[i].clone()) }
+    }
+    cmd.cwd = cwd.clone()
+    cmd.stderr = std.sys.Stream.Capture
+    // Zero would mean no limit at all.
+    cmd.timeout_ns = std.num.clamp(timeout_s, 1, MAX_SECONDS) * 1_000_000_000
+    if extra.len() > 0 || hide.len() > 0 { cmd.env = .Some(child_env(std.sys.Env.vars(), extra, hide, std.os.target() is .Windows)) }
+    try {
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        // A program that stops reading early still has an answer worth collecting.
+        let _ = try std.sys.IoChild.write_all(mut child, std.bytes.of_str(input))
+        std.sys.IoChild.close_stdin(mut child)
+        let done = std.sys.IoChild.close(move child)?
+        Ran { code: match done.status { .Code(c) => c.to_u64(), _ => 255 }, out: done.stdout, err: done.stderr, timed_out: done.timed_out }
+    } catch {
+        std.sys.IoError { path, kind } => {
+            if kind is .TimedOut { Ran { code: 255, out: "", err: "", timed_out: true } } else { fail std.sys.io(kind, path) }
+        },
+    }
+}
+
+/// The environment for a child: `vars` without the hidden ones, then `extra`, which replaces a
+/// variable of the same name. Windows ignores case in names.
+priv fn child_env(vars: Vec<(str, str)>, extra: Vec<str>, hide: Vec<str>, windows: bool) -> Vec<str> {
+    let all: Vec<str> = []
+    for kv in vars {
+        // Windows keeps the current folder of each drive in variables with no name.
+        if kv.0.is_empty() || matches_any(kv.0, hide, windows) { continue }
+        let replaced = false
+        for e in extra {
+            if same_name(kv.0, name_of(e), windows) { replaced = true }
+        }
+        if !replaced { all.push("${kv.0}=${kv.1}") }
+    }
+    for e in extra { all.push(e.clone()) }
+    all
+}
+
+priv fn name_of(pair: str) -> str {
+    let at = pair.find("=") ?? pair.len()
+    pair[0..at]
+}
+
+priv fn same_name(a: str, b: str, windows: bool) -> bool {
+    if windows { std.text.ascii_lower_str(a) == std.text.ascii_lower_str(b) } else { a == b }
+}
+
+priv fn matches_any(name: str, patterns: Vec<str>, windows: bool) -> bool {
+    for p in patterns {
+        if p.ends_with("*") {
+            let start = p[0..p.len() - 1]
+            if name.len() >= start.len() && name.is_char_boundary(start.len()) && same_name(name[0..start.len()], start, windows) { return true }
+        } else if same_name(name, p, windows) { return true }
+    }
+    false
+}

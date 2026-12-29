@@ -1,0 +1,363 @@
+/// The facts of one function: its failures, uses of the outside world, checks and possible crashes.
+namespace veinboard.facts
+
+/// A fact before it has a number. `order` is where in the code it happens.
+priv struct Found { line: u64, order: u64, kind: str, text: str, must: bool }
+
+/// What can go wrong in a call.
+priv struct Trouble {
+    /// Names of the failures, when they are 
+    names: Vec<str>
+    /// "Option" or "Result" when it gives back a value instead of failing.
+    value: str
+    /// Only raises what the code it is given raises.
+    forwards: bool
+    /// Came from the table of common methods, so it may be about another type.
+    guess: bool
+}
+
+/// The numbered facts of `funcs`. Calls are looked up in `all`, which `index` describes, and library
+/// functions in `library`, by full name.
+priv fn facts_of(funcs: Vec<veinboard.Func>, all: Vec<veinboard.Func>, index: Index, library: Map<str, Sig>) -> Vec<veinboard.Fact> {
+    let out: Vec<veinboard.Fact> = []
+    for f in funcs {
+        for x in found_in(f, all, index, library) {
+            out.push(veinboard.Fact { id: "f${out.len() + 1}", kind: x.kind.clone(), func: f.id.clone(), line: x.line, text: "line ${x.line}: ${x.text}", must: x.must })
+        }
+    }
+    out
+}
+
+priv fn found_in(func: veinboard.Func, funcs: Vec<veinboard.Func>, index: Index, library: Map<str, Sig>) -> Vec<Found> {
+    let code = read_code(func.source, func.line)
+    let sig = read_sig(func.signature)
+    let locals = locals_in(code, sig)
+    let guards = guards_in(code)
+    let out: Vec<Found> = []
+    for i in inside(code) {
+        let word = kind_of(code, i) == .Word && at(code, before(i)) != "."
+        let t = at(code, i)
+        if t == "?" && kind_of(code, i) == .Mark {
+            let rethrown = at(code, before(i)) == "=>"
+            if !rethrown && !ends_value(code, before(i)) { continue }
+            let failure = if rethrown { ("any failure not named before it is passed on", Trouble { names: [], value: "", forwards: false, guess: false }) } else { trouble_before(code, i - 1, func, funcs, index, library, locals) }
+            out.push(failure_at(code, i, failure.0, failure.1, func, sig, guards))
+        } else if word && t == "catch" && at(code, i + 1) == "{" && call_ending(code, i - 1) is .Some(c) && guarded_from(code, i) == c.from {
+            // `f() catch { ... }` needs no `?`.
+            let failure = trouble_before(code, i - 1, func, funcs, index, library, locals)
+            out.push(failure_at(code, i - 1, failure.0, failure.1, func, sig, guards))
+        } else if word && t == "fail" && at(code, i + 1) != ":" {
+            out.push(raised_at(code, i, func, funcs, index, library, sig, guards, locals))
+        } else if word && t == "assert" && !func.is_test && at(code, i + 1) != ":" {
+            let end = statement_end(code, i)
+            out.push(Found { line: line_of(code, i), order: i, kind: "crash", text: "crashes the program unless ${shown(code, i + 1, end, 80)}", must: true })
+        }
+    }
+    for c in calls_in(code) {
+        let all = shown(code, c.open, c.end, 400)
+        if outside(c.path, first_arg(code, c), all) is .Some(o) {
+            if !c.loose { out.push(Found { line: line_of(code, c.leaf), order: c.end, kind: o.kind.clone(), text: "${o.does} (${c.path})", must: true }) }
+        }
+    }
+    let wraps = func.source.len() > 0 && wraps_numbers(code)
+    add_crashes(mut out, code, locals, wraps)
+    out.sort_by { a, b => if a.line == b.line { a.order.cmp(b.order) } else { a.line.cmp(b.line) } }
+    out
+}
+
+/// `@overflow(wrap)` in front of the function turns off its overflow checks.
+priv fn wraps_numbers(code: Code) -> bool {
+    let i: u64 = 0
+    while i < code.open && at(code, i) != "fn" {
+        if at(code, i) == "overflow" && at(code, i + 2) == "wrap" { return true }
+        i += 1
+    }
+    false
+}
+
+/// What the value ending at token `end` is called in a fact, and what can go wrong with it.
+priv fn trouble_before(code: Code, end: u64, func: veinboard.Func, funcs: Vec<veinboard.Func>, index: Index, library: Map<str, Sig>, locals: Map<str, str>) -> (str, Trouble) {
+    let none = Trouble { names: [], value: "", forwards: false, guess: false }
+    let .Some(c) = call_ending(code, end) else { return ("the value ${shown(code, value_start(code, end), end, 60)}", none) }
+    if resolve(index, funcs, func, c.path, c.loose, locals) is .Some(i) {
+        return (funcs[i].id.clone(), from_sig(read_sig(funcs[i].signature)))
+    }
+    let full = library_name(c, locals)
+    if !full.is_empty() && library.lookup(full) is .Some(s) { return (c.path.clone(), from_sig(s)) }
+    let leaf = leaf_of(c.path)
+    // A project function with this name makes the table a poor guide.
+    if index.leaves.contains(leaf) { return (c.path.clone(), none) }
+    let names = common_failures(c.path, leaf, full)
+    (c.path.clone(), Trouble { names, value: "", forwards: false, guess: full.is_empty() })
+}
+
+priv fn from_sig(sig: Sig) -> Trouble {
+    let names: Vec<str> = []
+    let forwards = false
+    for n in sig.fails { if n.len() == 1 { forwards = true } else { names.push(n.clone()) } }
+    let gives = leaf_of(sig.gives)
+    let value = if sig.fails.len() == 0 && (gives == "Option" || gives == "Result") { gives } else { "" }
+    Trouble { forwards: forwards && names.len() == 0, names: if forwards { [] } else { names }, value, guess: false }
+}
+
+/// The full library name of a call, such as "std.Vec.get" for `Vec.get(...)`, or "" for a method
+/// and anything else.
+priv fn library_name(c: Call, locals: Map<str, str>) -> str {
+    let parts = c.path.split(".")
+    if c.loose || parts.len() < 2 || locals.contains(parts[0]) { return "" }
+    match parts[0] {
+        "std" => c.path.clone(),
+        "Vec" | "Map" | "Set" | "Option" | "Result" | "Box" | "Shared" | "Mutex" | "Atomic" => "std.${c.path}",
+        _ => "",
+    }
+}
+
+/// Failures of common library functions, taken from `blood show --sig` in Blood 0.0.26.
+priv fn common_failures(path: str, leaf: str, full: str) -> Vec<str> {
+    if path.starts_with("std.sys.Fs.read_text") { return ["std.sys.IoError", "std.Malformed"] }
+    if path.starts_with("std.sys.Fs.") || path.starts_with("std.sys.Stdio.") || path.starts_with("std.sys.Net.") || path == "std.sys.write_text" { return ["std.sys.IoError"] }
+    if !full.is_empty() && !full.starts_with("std.text.") && !full.starts_with("std.num.") && !full.starts_with("std.Vec.") && !full.starts_with("std.Map.") { return [] }
+    match leaf {
+        "split_once" | "rsplit_once" | "find" | "find_from" | "rfind" | "strip_prefix" | "strip_suffix" | "next_field" => ["std.NotFound"],
+        "get" | "get_str" | "pop" | "remove" | "swap_remove" | "insert" | "replace" | "set" | "take" | "index_of" | "binary_search" => ["std.NotFound"],
+        "parse_i64" | "parse_u64" => ["std.Malformed", "std.Overflow"],
+        "parse_f64" | "to_str" | "to_str_range" | "into_str" | "from_utf8" | "from_utf8_slice" | "from_hex" => ["std.Malformed"],
+        _ => [],
+    }
+}
+
+/// The fact for a failure of `what` passed on at token `i`.
+priv fn failure_at(code: Code, i: u64, what: str, trouble: Trouble, func: veinboard.Func, sig: Sig, guards: Vec<Guard>) -> Found {
+    let line = line_of(code, i)
+    let names = trouble.names.clone()
+    if trouble.guess && !fits(names, i, func, sig, guards) { names = [] }
+    let handled = false
+    for g in guards { if i >= g.from && i < g.to { handled = true } }
+    // The compiler makes a function list every failure that leaves it, so a list of one names it.
+    if names.len() == 0 && !handled && trouble.value.is_empty() && !trouble.forwards && sig.fails.len() == 1 && sig.fails[0].len() > 1 { names = sig.fails.clone() }
+    let gives = leaf_of(sig.gives)
+    let early = sig.fails.len() == 0 && !func.is_test && (gives == "Option" || gives == "Result")
+    if names.len() == 0 && (trouble.value == "Option" || trouble.value == "Result" || (early && !handled)) {
+        let kind = if trouble.value.is_empty() { gives } else { trouble.value.clone() }
+        let empty = kind == "Option"
+        let text = "$what can give back ${if empty { "nothing (.None)" } else { "an error (.Err)" }}"
+        return Found { line, order: i, kind: "stops", text: "$text; the function then gives that back at once", must: true }
+    }
+    if what.starts_with("any failure ") { return with_fate(line, i, what, names, false, func, sig, guards) }
+    let text = if names.len() > 0 {
+        "$what can fail with ${joined(short_names(names), "or")}"
+    } else if trouble.forwards {
+        "$what passes on any failure of the code it is given"
+    } else {
+        "$what can fail"
+    }
+    with_fate(line, i, text, names, !trouble.forwards, func, sig, guards)
+}
+
+/// Whether failures taken from the table agree with the handlers and the function's own list.
+priv fn fits(names: Vec<str>, i: u64, func: veinboard.Func, sig: Sig, guards: Vec<Guard>) -> bool {
+    for n in names {
+        let fate = fate_of(guards, i, n)
+        if !fate.leaves || func.is_test { continue }
+        let listed = false
+        for own in sig.fails { if same_name(own, n) || own.len() == 1 { listed = true } }
+        if !listed { return false }
+    }
+    true
+}
+
+/// Failure names as people write them in prose: "Malformed" for "std.Malformed", but "json.Bad"
+/// where the last part alone says too little.
+priv fn short_names(names: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for n in names {
+        let parts = n.split(".")
+        let leaf = parts[parts.len() - 1].clone()
+        out.push(if (leaf == "Bad" || leaf == "Error" || leaf == "Err") && parts.len() > 1 { "${parts[parts.len() - 2]}.$leaf" } else { leaf })
+    }
+    out
+}
+
+/// Finishes a fact with where the failure goes. With `lists`, an unnamed failure that leaves gets
+/// the failures the function says it has.
+priv fn with_fate(line: u64, i: u64, start: str, names: Vec<str>, lists: bool, func: veinboard.Func, sig: Sig, guards: Vec<Guard>) -> Found {
+    let out_of = if func.is_test { "makes the test fail" } else { "leaves the function" }
+    let text = "$start; "
+    let leaves = false
+    if names.len() == 0 {
+        let fate = fate_of(guards, i, "")
+        leaves = fate.leaves
+        if fate.arms.len() > 0 {
+            let said: Vec<str> = []
+            for a in fate.arms { said.push("${arm_name(a)} at line ${a.line}, which ${a.does}") }
+            text.push("it is caught here by ${std.text.join(said, "; ")}")
+            if fate.leaves { text.push("; anything else $out_of") }
+            if fate.kept { text.push("; anything else is kept as a value") }
+        } else if fate.kept {
+            text.push("it is kept as a value for the code to look at")
+        } else {
+            text.push("it $out_of")
+            if lists && sig.fails.len() > 0 && !func.is_test { text.push(", which can fail with ${joined(short_names(sig.fails), "or")}") }
+        }
+    } else {
+        // Failures that share a fate are said once.
+        let ends: Vec<str> = []
+        for n in names {
+            let fate = fate_of(guards, i, n)
+            if fate.leaves { leaves = true }
+            let parts: Vec<str> = []
+            for a in fate.arms { parts.push("caught at line ${a.line}${when(a, n)}, which ${a.does}") }
+            if fate.kept { parts.push("kept as a value for the code to look at") }
+            if fate.leaves { parts.push(if parts.len() > 0 { "otherwise it $out_of" } else { "it $out_of" }) }
+            ends.push(std.text.join(parts, "; "))
+        }
+        let short = short_names(names)
+        let same = true
+        for e in ends { if e != ends[0] { same = false } }
+        if same {
+            text.push(if ends[0].starts_with("it ") || ends[0].starts_with("caught") { ends[0].clone() } else { "it is ${ends[0]}" })
+        } else {
+            let said: Vec<str> = []
+            for n in 0..ends.len() { said.push(if ends[n].starts_with("it ") { "${short[n]} $out_of" } else { "${short[n]} is ${ends[n]}" }) }
+            text.push(std.text.join(said, "; "))
+        }
+    }
+    Found { line, order: i, kind: if leaves { "stops" } else { "caught" }, text, must: true }
+}
+
+/// When `arm` takes the failure `name` only sometimes, when that is.
+priv fn when(a: Arm, name: str) -> str {
+    let cases: Vec<str> = []
+    if takes(a, name) is .Some(false) {
+        for n in a.names { if !same_name(n, name) { cases.push(leaf_of(n)) } }
+    }
+    let out = if cases.len() > 0 { " when it is ${joined(cases, "or")}" } else { "" }
+    if a.picky { out.push(if out.is_empty() { " when its condition holds" } else { " and its condition holds" }) }
+    out
+}
+
+priv fn arm_name(a: Arm) -> str {
+    let name = if a.names.len() == 0 { "the handler for everything" } else { joined(short_names(a.names), "or") }
+    if a.picky { "$name (on a condition)" } else { name }
+}
+
+/// The fact for `fail X` at token `i`.
+priv fn raised_at(code: Code, i: u64, func: veinboard.Func, funcs: Vec<veinboard.Func>, index: Index, library: Map<str, Sig>, sig: Sig, guards: Vec<Guard>, locals: Map<str, str>) -> Found {
+    let line = line_of(code, i)
+    let end = value_end(code, i + 1)
+    let written = if at(code, i + 1) == "." { at(code, i + 2).to_owned() } else { path_from(code, i + 1) }
+    let leaf = leaf_of(written)
+    if is_upper(leaf) { return with_fate(line, i, "raises ${short_names([written.clone()])[0]}", [written.clone()], false, func, sig, guards) }
+    if call_ending(code, end) is .Some(c) {
+        let gives = ""
+        if resolve(index, funcs, func, c.path, c.loose, locals) is .Some(n) {
+            gives = read_sig(funcs[n].signature).gives
+        } else if c.path == "std.sys.io" || c.path == "std.sys.io_of" {
+            gives = "std.sys.IoError"
+        } else if library.lookup(library_name(c, locals)) is .Some(s) {
+            gives = s.gives.clone()
+        }
+        if gives.is_empty() { return with_fate(line, i, "raises the failure that ${c.path} makes", [], false, func, sig, guards) }
+        return with_fate(line, i, "raises ${short_names([gives.clone()])[0]}", [gives.clone()], false, func, sig, guards)
+    }
+    with_fate(line, i, "raises the failure held in ${shown(code, i + 1, end, 60)}", [], true, func, sig, guards)
+}
+
+/// Adds one fact for each line where whole-number arithmetic or indexing could crash.
+priv fn add_crashes(mut out: Vec<Found>, code: Code, locals: Map<str, str>, wraps: bool) {
+    let lines: Vec<u64> = []
+    let orders: Vec<u64> = []
+    let said: Vec<Vec<str>> = []
+    let past: u64 = 0
+    for i in inside(code) {
+        let risk = ""
+        if at(code, i) == "[" && kind_of(code, i) == .Open && is_tight(code, i) && !is_first(code, i) && ends_value(code, before(i)) {
+            // `v[..]` takes everything and can't miss.
+            if !(at(code, i + 1) == ".." && i + 2 == mate(code, i)) {
+                risk = "${shown(code, value_start(code, i - 1), mate(code, i), 60)} can be out of range"
+            }
+        } else if i >= past && is_arithmetic(code, i) {
+            let sum = arithmetic(code, i, locals, wraps)
+            past = sum.1
+            risk = sum.0.clone()
+        }
+        if risk.is_empty() { continue }
+        let line = line_of(code, i)
+        if lines.len() == 0 || lines[lines.len() - 1] != line {
+            lines.push(line)
+            orders.push(i)
+            said.push([])
+        }
+        let n = said.len() - 1
+        if !said[n].contains(risk) && said[n].len() < 4 { said[n].push(risk) }
+    }
+    for n in 0..lines.len() {
+        let text = "${joined(said[n], "and")}, which crashes the program"
+        // An `assert` on the same line already says it can crash there.
+        let added = for f in mut out {
+            if f.kind == "crash" && f.line == lines[n] {
+                f.text.push("; $text")
+                break true
+            }
+        } else { false }
+        if !added { out.push(Found { line: lines[n], order: orders[n], kind: "crash", text, must: false }) }
+    }
+}
+
+priv fn is_arithmetic(code: Code, i: u64) -> bool {
+    if kind_of(code, i) != .Mark || !ends_value(code, before(i)) { return false }
+    match at(code, i) {
+        "+" | "*" | "/" | "%" | "+=" | "-=" | "*=" | "/=" | "%=" => true,
+        "-" => !starts_statement(code, i),
+        _ => false,
+    }
+}
+
+/// How the arithmetic around the operator at `i` could crash, or "", and the token after it.
+priv fn arithmetic(code: Code, i: u64, locals: Map<str, str>, wraps: bool) -> (str, u64) {
+    let from = value_start(code, i - 1)
+    while from > 0 && is_arithmetic(code, from - 1) && !at(code, from - 1).ends_with("=") { from = value_start(code, from - 2) }
+    let to = i
+    let op = i
+    let fixed = true
+    let float = is_float(code, from, i - 1, locals)
+    let grows = false
+    let shrinks = false
+    let divides = false
+    if kind_of(code, from) != .Number || from != i - 1 { fixed = false }
+    while is_arithmetic(code, op) {
+        to = value_end(code, op + 1)
+        if is_float(code, op + 1, to, locals) { float = true }
+        let number = kind_of(code, to) == .Number && to == op + 1
+        if !number { fixed = false }
+        let sign = at(code, op)
+        if sign.starts_with("/") || sign.starts_with("%") {
+            // Dividing by a written number other than 0 is safe.
+            if !number || !has_nonzero(at(code, to)) { divides = true }
+        } else if sign.starts_with("-") {
+            shrinks = true
+        } else {
+            grows = true
+        }
+        op = to + 1
+    }
+    let how: Vec<str> = []
+    if !wraps && grows { how.push("get too big") }
+    if !wraps && shrinks { how.push(if grows { "too small" } else { "get too small (below zero for unsigned numbers)" }) }
+    if divides { how.push("divide by zero") }
+    if fixed || float || how.len() == 0 { return ("", op) }
+    ("${shown(code, from, to, 60)} can ${joined(how, "or")}", op)
+}
+
+priv fn has_nonzero(number: str) -> bool {
+    for i in 0..number.len() { if number.byte(i) >= '1' && number.byte(i) <= '9' { return true } }
+    false
+}
+
+/// Whether the value from token `a` to `b` is clearly a decimal number, which never crashes.
+priv fn is_float(code: Code, a: u64, b: u64, locals: Map<str, str>) -> bool {
+    if a == b && kind_of(code, a) == .Number { return at(code, a).contains(".") || at(code, a).ends_with("f64") || at(code, a).ends_with("f32") }
+    let type = locals.lookup(at(code, a)) ?? ""
+    if a == b && (type == "f64" || type == "f32") { return true }
+    at(code, b) == ")" && (at(code, before(mate(code, b))) == "to_f64" || at(code, before(mate(code, b))) == "to_f32")
+}

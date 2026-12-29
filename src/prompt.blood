@@ -1,0 +1,165 @@
+/// Turns a part into a question for an AI, and the AI's reply into a chart.
+namespace veinboard.prompt
+
+/// The reply held no usable chart. `message` is a plain sentence for people.
+@derive(Show)
+pub struct BadReply { pub message: str }
+
+/// Lists that only help the AI are cut here so a huge project still fits in one question. Lines to
+/// cover and facts that must be mentioned are never cut.
+priv const MAX_HELPERS: u64 = 150
+priv const MAX_HELPERS_OVERVIEW: u64 = 60
+priv const MAX_POSSIBLE_CRASHES: u64 = 40
+priv const MAX_DOC: u64 = 400
+
+/// The question. `previous` and `issues` are the last attempt and what was wrong with it, or
+/// `.None` and `[]` the first time.
+pub fn ask(part: veinboard.Part, previous: Option<veinboard.Chart>, issues: Vec<veinboard.Issue>) -> veinboard.Ask {
+    let program = program_text(part)
+    let last = match previous {
+        .Some(c) => std.json.encode(c),
+        .None => "",
+    }
+    let mark = marker(program, last)
+    let sections: Vec<str> = [job(part), WORDS.clone(), shape_for(part), "$EXAMPLE_INTRO\n\n$EXAMPLE", READING.clone(), checklist(part)]
+    sections.push("${PROGRAM.replace("MARK", mark)}\n\n${fenced(program, mark)}")
+    if !last.is_empty() || issues.len() > 0 { sections.push(second_try(last, issues, mark)) }
+    sections.push("# Now answer\n\nWrite the flowchart for the program above. Check that everything in the checklist is used. Start with { and end with }. Reply with only the JSON.")
+    veinboard.Ask { system: SYSTEM.clone(), prompt: std.text.join(sections, "\n\n"), schema: SCHEMA.clone() }
+}
+
+priv fn shape_for(part: veinboard.Part) -> str {
+    if !veinboard.facts.is_overview(part) { return SHAPE.clone() }
+    SHAPE.replace("Use 4 to 9 steps, or fewer if there is very little code.", "Use 6 to 14 steps.").replace("the lines of code this step explains", "the functions this step is about")
+}
+
+priv fn most_helpers(part: veinboard.Part) -> u64 { if veinboard.facts.is_overview(part) { MAX_HELPERS_OVERVIEW } else { MAX_HELPERS } }
+
+priv fn job(part: veinboard.Part) -> str {
+    let out = "# Your job\n\n$JOB\n\n"
+    out.push(if part.id == "whole" { JOB_WHOLE } else { JOB_ONE })
+    if veinboard.facts.is_overview(part) { out.push(" $JOB_OVERVIEW") }
+    if part.funcs.len() == 1 && part.funcs[0].is_test { out.push(" $JOB_TEST") }
+    out
+}
+
+/// What the answer has to use, as exact text to copy.
+priv fn checklist(part: veinboard.Part) -> str {
+    let out = "# Checklist\n\n"
+    out.push(if veinboard.facts.is_overview(part) {
+        "The functions this program is made of. Put every one in the \"covers\" of the step it helps with, copied exactly. Small helpers go with the step that uses them:\n"
+    } else {
+        "The lines of code that do something, as function:line. Put every one in the \"covers\" of at least one step, copied exactly. A run of lines can be a range, like garden.water:4-7:\n"
+    })
+    for c in part.covers { out.push("$c\n") }
+    let must: Vec<str> = []
+    let handled = false
+    let possible = false
+    for f in part.facts {
+        if f.must { must.push(f.id.clone()) } else { possible = true }
+        if f.kind == "caught" { handled = true }
+    }
+    if must.len() > 0 {
+        out.push("\nThe facts that must be mentioned. They are listed with the program below. Put every id in the \"about\" of a note, on the step that covers its line. One note can deal with several facts:\n${std.text.join(must, " ")}\n")
+    }
+    if handled {
+        out.push("\nA \"handled\" fact is a failure the program deals with. Use a \"stops\" note if the work ends there, or \"answer\" if it goes on.\n")
+    }
+    if possible {
+        out.push("\n\"Possible\" facts are optional. Mention one only if ordinary use or bad input could cause it.\n")
+    }
+    let ids = openable(part)
+    if ids.len() > 0 {
+        let when = if part.id == "whole" { "a step is mostly the work of that one function" } else { "a step is a call to that function" }
+        out.push("\nCan be opened. Put one of these in \"opens\" when $when, so people can look inside:\n${std.text.join(ids, "\n")}")
+    } else {
+        out.push("\nCan be opened: nothing. Leave \"opens\" as \"\" in every step.")
+    }
+    out
+}
+
+/// Functions with a chart of their own that a step may lead to. The one a program starts in is left
+/// out: its chart is the whole program again.
+priv fn openable(part: veinboard.Part) -> Vec<str> {
+    let out: Vec<str> = []
+    if part.id == "whole" {
+        for f in part.funcs {
+            if f.name != "main" { out.push(f.id.clone()) }
+        }
+    }
+    for h in part.helpers {
+        if h.id != part.id && out.len() < most_helpers(part) { out.push(h.id.clone()) }
+    }
+    out
+}
+
+/// Everything taken from the program: facts, helpers and code.
+priv fn program_text(part: veinboard.Part) -> str {
+    let out = ""
+    if part.facts.len() > 0 { out.push("== Facts ==\n") }
+    let possible: u64 = 0
+    for f in part.facts {
+        if !f.must {
+            possible += 1
+            if possible > MAX_POSSIBLE_CRASHES { continue }
+        }
+        let kind = match f.kind {
+            "crash" => "crashes",
+            "caught" => "handled",
+            k => k.clone(),
+        }
+        out.push("${f.id} ($kind${if f.must { "" } else { ", possible" }}) at ${f.func}:${f.line}: ${one_line(f.text)}\n")
+    }
+    if part.helpers.len() > 0 { out.push("\n== Helpers, called by the code but not shown in full ==\n") }
+    for i in 0..part.helpers.len() {
+        if i == most_helpers(part) {
+            out.push("and ${part.helpers.len() - i} more\n")
+            break
+        }
+        let h: view veinboard.Func = part.helpers[i]
+        out.push("${h.id}: ${one_line(h.signature)}\n")
+        if !h.doc.is_empty() { out.push("  ${shorten(one_line(h.doc), MAX_DOC)}\n") }
+    }
+    for f in part.funcs {
+        out.push("\n== Code of ${f.id} ==\n")
+        if !f.doc.is_empty() { out.push("Comment: ${one_line(f.doc)}\n") }
+        for i in 0..f.source.len() { out.push("${f.line + i} | ${f.source[i]}\n") }
+    }
+    out
+}
+
+/// The last answer and what to change in it.
+priv fn second_try(last: str, issues: Vec<veinboard.Issue>, mark: str) -> str {
+    let out = "# Your last answer\n\nYou already tried this once. "
+    if last.is_empty() {
+        out.push("Your answer could not be used.")
+    } else {
+        out.push("This was your answer:\n\n${fenced(last, mark)}\n\nSend the whole corrected flowchart, not only the changes. Keep what was right.")
+    }
+    if issues.len() > 0 {
+        out.push(" Fix all of this:")
+        for i in issues { out.push("\n- ${one_line(if i.fix.is_empty() { i.text } else { i.fix })}") }
+    }
+    out
+}
+
+/// A marker found in neither text, whatever case it is written in, so nothing in them can end the
+/// fence early.
+priv fn marker(program: str, last: str) -> str {
+    let a = std.text.ascii_lower_str(program)
+    let b = std.text.ascii_lower_str(last)
+    let n: u64 = 1
+    while a.contains("program-$n") || b.contains("program-$n") { n += 1 }
+    "PROGRAM-$n"
+}
+
+priv fn fenced(text: str, mark: str) -> str { "<<<$mark\n${text.trim()}\n$mark>>>" }
+
+/// `s` with every run of spaces and line breaks made one space.
+priv fn one_line(s: str) -> str { std.text.join(std.text.split_whitespace(s), " ") }
+
+/// `s`, cut to at most `max` bytes plus an ellipsis.
+priv fn shorten(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
+    "${s[0..s.floor_char_boundary(max)]}…"
+}

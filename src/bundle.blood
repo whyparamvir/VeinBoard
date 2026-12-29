@@ -1,0 +1,31 @@
+/// Puts the web page into the program, so VeinBoard is one file. Run after changing `web/`:
+/// `blood run veinboard.bundle.main`.
+namespace veinboard.bundle
+
+const FILES: [str; 9] = ["index.html", "base.css", "board.css", "panel.css", "api.js", "voice.js", "feedback.js", "agent.js", "connect.js"]
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        let out = "/// Made by `blood run veinboard.bundle.main` from `web/`. Don't edit.\nnamespace veinboard.assets\n\npub fn get(name: str) -> Option<str> {\n    match name {\n"
+        let names: Vec<str> = ["board.js"]
+        for f in FILES { names.push(f.clone()) }
+        for name in names {
+            let text = std.sys.Fs.read_text("web/$name")?.replace("\r\n", "\n")
+            if name == "index.html" { text = text.replace("<script src=\"mock.js\"></script>", "") }
+            if name == "base.css" {
+                let font = std.enc.base64_str(std.sys.Fs.read("web/fonts/anton.woff2")?, .Standard)
+                text = text.replace("fonts/anton.woff2", "data:font/woff2;base64,$font")
+            }
+            if text.contains("\"####") { std.sys.Stdio.eprintln("$name holds a quote followed by ####, which can't be bundled"); return 1 }
+            out.push("        \"$name\" => .Some(r####\"")
+            out.push(text)
+            out.push("\"####),\n")
+        }
+        out.push("        _ => .None,\n    }\n}\n")
+        std.sys.write_text("src/assets.blood", out)?
+        0
+    } catch {
+        std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("Can't read or write $path. Run this from the project folder."); 1 },
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("A file in web/ isn't valid text."); 1 },
+    }
+}

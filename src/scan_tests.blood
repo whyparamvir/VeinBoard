@@ -1,0 +1,390 @@
+namespace veinboard.scan
+
+/// "id line-end" for each function, which is what most tests below look at.
+priv fn places(p: veinboard.Project) -> str {
+    let out: Vec<str> = []
+    for f in p.funcs { out.push("${f.id} ${f.line}-${f.end_line}") }
+    std.text.join(out, "\n")
+}
+
+priv fn found(text: str) -> str { places(source("a.blood", text)) }
+
+test "the sample program is read exactly" {
+    let p = source("main.blood", SAMPLE)
+    assert places(p) == """
+        top3.totals 7-20
+        top3.ranked 22-32
+        top3.report 34-40
+        top3.top3 42-44
+        top3.main 46-61
+        top3.test:top3 sums and sorts 63-65
+        top3.test:bad line is malformed 67-76
+        top3.test:main reads scores from env path 78-85
+        """
+    assert p.entry == "top3.main" && p.problems.len() == 0 && p.files == ["main.blood"]
+    let f = p.funcs[0]
+    assert f.name == "totals" && f.file == "main.blood" && !f.is_test
+    assert f.doc == "Sum scores per name from `name,score` lines; blank lines are skipped."
+    assert f.signature == "pub fn totals(text: str) -> Map<str, i64> fails { std.Malformed, std.Overflow, std.NotFound }"
+    assert f.source.len() == 14
+    assert f.source[0] == "pub fn totals(text: str) -> Map<str, i64> fails { std.Malformed, std.Overflow, std.NotFound } {"
+    assert f.source[13] == "}"
+    let t = p.funcs[5]
+    assert t.is_test && t.name == "top3 sums and sorts" && t.signature == "test \"top3 sums and sorts\""
+}
+
+test "brackets and keywords inside quotes and comments are not code" {
+    assert found(r##"
+fn a() {
+    let s = "} fn no() { \" }"
+    let deep = "x ${pick({ y => "in } ${z["}"]} {" })} }"
+    let cash = "$${ $$${n} $ }"
+    let raw = r"\" + r#"}" } fn no() {"#
+    let bytes = b"}\"}"
+    let c = [c"}", '{', '"', '\'', '\\', '}', '\u{7D}', 'é']
+    // } fn no() {
+    /// }
+    let tagged = sql"} $x"
+    let name = r#test + tr"}"
+    let web = "http://a.b/{" // "
+}
+fn b() { """
+    } " ""
+    ${"}"} \""" {
+    """ }
+"##) == "a 2-14\nb 15-18"
+}
+
+test "brackets before the body are not the body" {
+    let p = source("a.blood", """
+        pub fn long<T: Pick<(u8, u8)>, F: A -> B>(
+            a: T, // first {
+            f: fn(u64) -> u64 = { x => x + 1 },
+            b: [u8; 4],
+        ) -> view T from { a }
+            needs { std.sys.Fs, std.sys.Env }
+            fails {
+                std.Malformed,
+                std.NotFound,
+            }
+            requires b.len() > (if a { 1 } else { 2 }) && match b { [] => true, _ => false }
+            requires if a { b } else if c { d } else { e }
+            ensures { r => r > 0 }
+        {
+            1
+        }
+        fn next() {}
+        """)
+    assert places(p) == "long 1-16\nnext 17-17"
+    assert p.funcs[0].signature == "pub fn long<T: Pick<(u8, u8)>, F: A -> B>(a: T, f: fn(u64) -> u64 = { x => x + 1 }, b: [u8; 4]) -> view T from { a } needs { std.sys.Fs, std.sys.Env } fails { std.Malformed, std.NotFound } requires b.len() > (if a { 1 } else { 2 }) && match b { [] => true, _ => false } requires if a { b } else if c { d } else { e } ensures { r => r > 0 }"
+    assert p.funcs[1].signature == "fn next()"
+}
+
+test "a parameter may be named like the words before a body" {
+    assert found("""
+        fn copy(at: u64, from: u64)
+            requires at > from && at - from {
+            go()
+        }
+        prop "holds"(n: u64) where n > 0 provide { Clock.Fixed } {
+            go()
+        }
+        fn last() {}
+        """) == "copy 1-4\ntest:holds 5-7\nlast 8-8"
+}
+
+test "members carry the name of what holds them" {
+    assert found("""
+        namespace app
+        pub service Fs default Fs.Live {
+            fn read(path: str) -> str
+            /// Answers for itself.
+            fn exists(path: str) -> bool { true }
+            fn close();
+        }
+        layer Fs.Live(move root: str): Fs, Extra needs { Env } fails { Bad } {
+            let open: fn(u64) -> u64 = { x => x }
+            defer stop()
+            @inline priv fn read(path: str) -> str { path }
+            ..
+        }
+        impl<T: Show> std.Show for Box<T> { fn show(b: Self) -> str { "" } }
+        impl Size for [u8; 4] {
+            fn size(b: Self) -> u64 { 4 }
+        }
+        impl std.Eq for Point;
+        trait Shape<T = u64> {
+            const SIDES: u64
+            fn area(s: Self) -> u64
+            fn twice(s: Self) -> u64 { 2 }
+        }
+        layer Both = { Fs.Live, Other }
+        bundle All = { Fs.Live }
+        struct layer { fn_count: u64 = 1, test: str }
+        const RUN: fn(u64) -> u64 = { x => x }
+        extern service C { fn getpid() -> i32 = "getpid"; }
+        fn load(at: u64) -> u64 = @intrinsic("rt_load")
+        fn Box.go() {}
+        """) == """
+        app.Fs.exists 5-5
+        app.Fs.Live.read 11-11
+        app.Box.show 14-14
+        app.[u8; 4].size 16-16
+        app.Shape.twice 22-22
+        app.Box.go 30-30
+        """
+}
+
+test "each namespace holds until the next, and repeated ids are told apart" {
+    let p = source("a.blood", """
+        fn go() {}
+        test "same" {}
+        namespace a.b;
+        fn go() {}
+        fn go() {}
+        test "same" {}
+        test "same" {}
+        test "same#2" {}
+        namespace r#test.c
+        fn r#in() {}
+        fn go() {}
+        """)
+    assert places(p) == """
+        go 1-1
+        test:same 2-2
+        a.b.go 4-4
+        a.b.go#2 5-5
+        a.b.test:same 6-6
+        a.b.test:same#2 7-7
+        a.b.test:same#2#2 8-8
+        r#test.c.r#in 10-10
+        r#test.c.go 11-11
+        """
+    assert p.funcs[3].name == "go"
+}
+
+test "docs belong to the item below them, across attributes" {
+    let p = source("a.blood", """
+        /// About the namespace.
+        namespace a
+        /// One.
+        ///
+        ///   Two.
+        // Not a doc.
+        @derive(Eq, note: "}")
+        @cold
+
+        pub fn a(
+            /// About x.
+            x: u64
+        ) {}
+        fn b() {}
+        /// Of a struct.
+        struct S { x: u64 }
+        service V {
+            fn bare() -> u64
+            /// For c.
+            fn c() {}
+        }
+        """)
+    assert p.funcs[0].doc == "One.\n\n  Two." && p.funcs[0].line == 10
+    assert p.funcs[0].signature == "pub fn a(x: u64)"
+    assert p.funcs[1].doc == "" && p.funcs[2].id == "a.V.c" && p.funcs[2].doc == "For c."
+}
+
+test "titles are read the way people see them" {
+    let p = source("a.blood", r##"
+test "a \"b\" \\d $x ${y} $$z \u{e9}\x41\t." provide { Clock.Fixed } { go() }
+test r#"raw "one" \n"# { }
+prop "always"(x: u64, y: Vec<u8>) where x > 0 {
+}
+"##)
+    assert p.funcs[0].name == "a \"b\" \\d $$x $${y} $$z éA\t."
+    assert p.funcs[1].name == r#"raw "one" \n"#
+    assert p.funcs[2].id == "test:always" && p.funcs[2].is_test && p.funcs[2].end_line == 5
+}
+
+test "Windows line endings, a byte-order mark and other languages are handled" {
+    let p = source("a.blood", "\u{FEFF}fn a() {\r\n    \"日本 } é\"\r\n}\r\n// ñ {\r\n/// Größe.\r\nfn b() {}")
+    assert places(p) == "a 1-3\nb 6-6"
+    assert p.funcs[0].source == ["fn a() {", "    \"日本 } é\"", "}"]
+    assert p.funcs[1].doc == "Größe." && p.problems.len() == 0
+    assert found("#!/usr/bin/env blood { \"\nfn a() {}") == "a 2-2"
+}
+
+test "a broken file says where and keeps what came before" {
+    let cases: Vec<(str, str, u64)> = [
+        ("fn a() {}\nfn b() {\n    if x {\n}\nfn c() {}\n", "a 1-1", 2),
+        ("fn a() {}\nfn b() {\n    \"open\n}\nfn c() {}\n", "a 1-1", 3),
+        ("fn a() {}\nfn b() { r#\"open\" }\nfn c() {}\n", "a 1-1", 2),
+        ("fn a() {}\nfn b() { \"$${open\" }\nfn c() {}\n", "a 1-1", 2),
+        ("fn a() {}\n}\nfn c() {}\n", "a 1-1", 2),
+        ("fn a() {}\nfn b(x: u64 {}\nfn c() {}\n", "a 1-1", 2),
+        ("layer A.B: A {\n    fn a() {}\n", "A.B.a 2-2", 1),
+        ("fn a() {}\nstruct S {\n", "a 1-1", 2),
+    ]
+    for c in cases {
+        let p = source("a.blood", c.0)
+        assert places(p) == c.1
+        assert p.problems.len() == 1
+        assert p.problems[0].file == "a.blood" && p.problems[0].line == c.2
+    }
+}
+
+test "odd endings do not stop the reader" {
+    for text in ["", "\u{FEFF}", "fn", "fn a", "fn a(", "test", "test \"a\"", "'", "\"", "r#", "r#\"", "@", "///", "/", "impl", "impl X for", "layer", "namespace", "\\", "\"\\", "\"$$", "\"$${", "'\\", "}", "b\"\\", "pub"] {
+        assert source("a.blood", text).funcs.len() == 0
+    }
+}
+
+test "quotes nested too deep are refused, not followed" {
+    let text = "fn a() {}\nfn b() { "
+    for _ in 0..2000 { text.push("\"$${") }
+    let p = source("a.blood", text)
+    assert places(p) == "a 1-1" && p.problems[0].line == 2
+}
+
+test "a folder is walked in order and hidden or built folders are left out" {
+    provide { std.sys.MemFs } {
+        for dir in ["/w/app/src/deep", "/w/app/.git", "/w/app/src/.x", "/w/app/target", "/w/app/node_modules/m"] { std.sys.Fs.make_dir_all(dir)? }
+        std.sys.write_text("/w/app/package.blood", "/// \"\nPackage {\n    name: \"app\"\n    deps: [Dep { entry: \"no\" }]\n    entry: \"b.start\" // here\n}\n")?
+        std.sys.write_text("/w/app/workspace.blood", "Workspace { }")?
+        std.sys.write_text("/w/app/src/b.blood", "namespace b\nfn start() {}\nfn main() {}\nfn same() {}\n")?
+        std.sys.write_text("/w/app/src/a.blood", "namespace b\nfn same() {}\nfn main() {")?
+        std.sys.write_text("/w/app/src/deep/c.blood", "fn c() {}")?
+        std.sys.write_text("/w/app/src/package.blood", "fn no() {}")?
+        std.sys.write_text("/w/app/src/notes.md", "fn no() {}")?
+        for hidden in ["/w/app/.git/x.blood", "/w/app/src/.x/x.blood", "/w/app/target/x.blood", "/w/app/node_modules/m/x.blood"] { std.sys.write_text(hidden, "fn no() {}")? }
+        let p = project("/w/app")?
+        assert p.name == "app" && p.entry == "b.start"
+        assert p.files == ["src/a.blood", "src/b.blood", "src/deep/c.blood"]
+        assert places(p) == "b.same 2-2\nb.start 2-2\nb.main 3-3\nb.same#2 4-4\nc 1-1"
+        assert p.funcs[1].file == "src/b.blood"
+        assert p.problems.len() == 1 && p.problems[0].file == "src/a.blood" && p.problems[0].line == 3
+        assert project("/w/app/")?.name == "app"
+    }
+}
+
+test "a linked folder is reported and never followed" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p/src")?
+        std.sys.write_text("/p/src/a.blood", "fn a() {}")?
+        std.sys.Fs.symlink("/p", "/p/src/round")?
+        std.sys.Fs.symlink("/p/gone", "/p/src/broken")?
+        let p = project("/p")?
+        assert places(p) == "a 1-1"
+        assert p.problems.len() == 1 && p.problems[0].file == "src/round"
+    }
+}
+
+test "without a usable entry a run starts in the only main" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p")?
+        std.sys.write_text("/p/package.blood", "Package { name: \"p\", entry: \"p.gone\" }")?
+        std.sys.write_text("/p/a.blood", "namespace p\ntest \"main\" {}\nfn Tool.main() {}\nlayer L.M: L { fn main() {} }\nfn main() {}\n")?
+        assert project("/p")?.entry == "p.main"
+        let one = project("/p/a.blood")?
+        assert one.name == "a.blood" && one.files == ["a.blood"] && one.entry == "p.main" && one.funcs.len() == 4
+        std.sys.write_text("/p/b.blood", "namespace q\nfn main() {}\n")?
+        assert project("/p")?.entry == ""
+    }
+}
+
+test "a missing folder fails, and damaged text is a problem" {
+    provide { std.sys.MemFs } {
+        assert (try { let _ = project("/nowhere")?; false } catch { std.sys.IoError { .. } => true })
+        std.sys.Fs.make_dir_all("/p")?
+        std.sys.Fs.write("/p/a.blood", b"fn a() {\n    \"\xff }\"\n}\nfn b() {}\n")?
+        let p = project("/p")?
+        assert places(p) == "a 1-3\nb 4-4"
+        assert p.problems.len() == 1 && p.problems[0].line == 2 && p.problems[0].file == "a.blood"
+    }
+}
+
+/// `samples/top3/main.blood`, copied because tests on the VM can't open real files.
+priv const SAMPLE: str = r#"/// Parsing `name,score` lines, summing in a `Map`, sorting, and handling typed failures.
+namespace top3
+
+pub struct Entry { name: str, total: i64 }
+
+/// Sum scores per name from `name,score` lines; blank lines are skipped.
+pub fn totals(text: str) -> Map<str, i64> fails { std.Malformed, std.Overflow, std.NotFound } {
+    let m = Map.new()
+    for line in text.lines() {
+        let l = line.trim()
+        if !l.is_empty() {
+            let kv = l.split_once(",")?
+            let score = std.num.parse_i64(kv.after.trim())?
+            let name = kv.before.trim()
+            let old = m.lookup(name) ?? 0
+            m.insert(name, old + score)
+        }
+    }
+    m
+}
+
+pub fn ranked(m: Map<str, i64>) -> Vec<Entry> {
+    let v: Vec<Entry> = []
+    m.for_each { name, total => v.push(Entry { name: name.clone(), total }) }
+    v.sort_by { a, b =>
+        match b.total.cmp(a.total) {
+            .Equal => a.name.cmp(b.name),
+            o => o,
+        }
+    }
+    v
+}
+
+pub fn report(v: Vec<Entry>, n: u64) -> str {
+    let out = ""
+    for i in 0..std.num.min(v.len(), n) {
+        out.push("${v[i].name} ${v[i].total}\n")
+    }
+    out
+}
+
+pub fn top3(text: str) -> str fails { std.Malformed, std.Overflow, std.NotFound } {
+    report(ranked(totals(text)?), 3)
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let path = std.sys.Env.var("SCORES") ?? "scores.csv"
+    try {
+        let text = std.sys.Fs.read_text(path)?
+        std.sys.Stdio.write_out(top3(text)?)?
+        0
+    } catch {
+        std.sys.IoError { path: p, .. } => {
+            std.sys.Stdio.eprintln("I/O error: $p")
+            1
+        },
+        std.Malformed { .. } => 2,
+        std.Overflow {} => 2,
+        std.NotFound {} => 2,
+    }
+}
+
+test "top3 sums and sorts" {
+    assert top3("ann,5\nbob,3\nann,4\ncy,10\ndee,1\n")? == "cy 10\nann 9\nbob 3\n"
+}
+
+test "bad line is malformed" {
+    assert (try {
+        let _ = top3("ann,x\n")?
+        false
+    } catch {
+        std.Malformed { .. } => true,
+        std.Overflow {} => false,
+        std.NotFound {} => false,
+    })
+}
+
+test "main reads scores from env path" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("SCORES", "/scores.csv")
+        std.sys.write_text("/scores.csv", "ann,5\nbob,9\n")?
+        assert main() == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "bob 9\nann 5\n"
+    }
+}
+"#

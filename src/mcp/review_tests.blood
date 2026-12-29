@@ -1,0 +1,165 @@
+/// The wait for a review, with a made-up reviewer and a clock that is set by hand.
+namespace veinboard.mcp
+
+/// What the test changes while the wait goes on, and what the tools did.
+priv struct Desk {
+    priv sent: Option<veinboard.Sent> = .None
+    priv now: u64 = 1_000
+    priv log: Vec<str> = []
+}
+
+priv layer Board.Desk(desk: std.sync.Shared<std.sync.Mutex<Desk>>): Board needs { Board } {
+    fn has_sent() -> bool { std.sync.Shared.with_mutex(desk, { d => d.sent is .Some(_) }) }
+    fn take_sent(name: str) -> Option<veinboard.Sent> fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex(desk, { mut d => {
+            let out = d.sent.clone()
+            d.sent = .None
+            if out is .Some(_) { d.log.push("$name took it") }
+            out
+        } })
+    }
+    fn answer(id: str, by: str, state: str, text: str) -> bool fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex(desk, { mut d => d.log.push("$by/$state/$text") })
+        id == "fb-1"
+    }
+    fn show() -> Option<str> {
+        std.sync.Shared.with_mutex(desk, { mut d => d.log.push("shown") })
+        Board.show()
+    }
+    fn report(name: str, waiting: bool) { std.sync.Shared.with_mutex(desk, { mut d => d.log.push("$name ${if waiting { "waits" } else { "is busy" }}") }) }
+    fn now() -> u64 { std.sync.Shared.with_mutex(desk, { d => d.now }) }
+    ..
+}
+
+priv fn made_sent(what: str, explain: Vec<str>) -> veinboard.Sent { veinboard.Sent { number: 1, what: what.clone(), explain: explain.clone(), items: [], taken_by: "" } }
+
+/// A world in which the whole program is explained.
+priv fn ready_world() -> World {
+    let w = made_world()
+    w.saved = [made_saved(w.project, "whole", 0)]
+    w.findings = "- Feedback fb-1: use the lowest price."
+    w
+}
+
+/// Everything `session` has queued, as text.
+priv fn queued(mut session: mcp.Session) -> str {
+    let out = ""
+    if session.has_outbound() { for frame in session.take_outbound() { out.push(std.text.from_utf8_lossy(frame.bytes.view_of())); out.push("\n") } }
+    out
+}
+
+/// `ask_for_review` as call number `id`, asking to be told of progress.
+priv fn asks(id: u64) -> str { "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":\"ask_for_review\",\"arguments\":{},\"_meta\":{\"progressToken\":\"p$id\"}}}" }
+
+priv fn hears(mut s: mcp.Session, mut m: Memory, line: str) -> str needs { Board } {
+    if s.feed(std.bytes.of_str(line)) is .Some(event) { handle(mut s, mut m, event) }
+    queued(mut s)
+}
+
+test "mcp ask_for_review waits, and other calls are answered meanwhile" {
+    let desk = std.sync.Shared.new_mutex<Desk>(Desk {})
+    defer std.sync.Shared.release_mutex(move desk)
+    provide { Board.Made(ready_world()), Board.Desk(desk) } {
+        let s = greeted()?
+        let m = Memory {}
+        assert hears(mut s, mut m, asks(5)) == ""
+        assert m.wait is .Some(_)
+        assert hears(mut s, mut m, tool_call("list_parts", "{}")).contains("Parts: 3")
+        pass_on(mut s, mut m)
+        assert queued(mut s) == ""
+        std.sync.Shared.with_mutex(desk, { mut d => d.now = 17_000 })
+        pass_on(mut s, mut m)
+        let beat = queued(mut s)
+        assert beat.contains("notifications/progress") && beat.contains("\"p5\"")
+        std.sync.Shared.with_mutex(desk, { mut d => d.sent = .Some(made_sent("feedback", ["shop.total"])) })
+        pass_on(mut s, mut m)
+        let got = queued(mut s)
+        assert got.contains("\"id\":5") && got.contains("use the lowest price") && got.contains("answer_feedback") && got.contains("shop.total") && got.contains("call ask_for_review again")
+        assert m.wait is .None
+        pass_on(mut s, mut m)
+        assert queued(mut s) == ""
+        let log = std.sync.Shared.with_mutex(desk, { d => std.text.join(d.log, ", ") })
+        assert log == "shown, Claude Desktop waits, Claude Desktop waits, Claude Desktop took it, Claude Desktop is busy"
+    }
+}
+
+test "mcp ask_for_review answers at once when something was sent already" {
+    let desk = std.sync.Shared.new_mutex<Desk>(Desk { sent: .Some(made_sent("right", [])) })
+    defer std.sync.Shared.release_mutex(move desk)
+    provide { Board.Made(ready_world()), Board.Desk(desk) } {
+        let s = greeted()?
+        let m = Memory {}
+        let got = hears(mut s, mut m, asks(5))
+        assert got.contains("looks right") && !got.contains("call ask_for_review again") && m.wait is .None
+    }
+}
+
+test "mcp ask_for_review stops when the app gives up on it" {
+    let desk = std.sync.Shared.new_mutex<Desk>(Desk {})
+    defer std.sync.Shared.release_mutex(move desk)
+    provide { Board.Made(ready_world()), Board.Desk(desk) } {
+        let s = greeted()?
+        let m = Memory {}
+        let _ = hears(mut s, mut m, asks(5))
+        let _ = hears(mut s, mut m, r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":5}}"#)
+        assert m.wait is .None
+        std.sync.Shared.with_mutex(desk, { mut d => d.sent = .Some(made_sent("feedback", [])) })
+        pass_on(mut s, mut m)
+        assert queued(mut s) == ""
+        // What was sent waits for the next call, whichever that is.
+        assert hears(mut s, mut m, tool_call("get_feedback", "{}")).contains("use the lowest price")
+    }
+}
+
+test "mcp ask_for_review returns before the app's own limit" {
+    let desk = std.sync.Shared.new_mutex<Desk>(Desk {})
+    defer std.sync.Shared.release_mutex(move desk)
+    provide { Board.Made(ready_world()), Board.Desk(desk) } {
+        let s = greeted()?
+        let m = Memory {}
+        let _ = hears(mut s, mut m, asks(5))
+        std.sync.Shared.with_mutex(desk, { mut d => d.now = 51_001 })
+        pass_on(mut s, mut m)
+        assert queued(mut s).contains("still looking") && m.wait is .None
+        let long = Memory { most_wait: 1_500_000 }
+        let _ = hears(mut s, mut long, asks(6))
+        std.sync.Shared.with_mutex(desk, { mut d => d.now = 1_000_000 })
+        pass_on(mut s, mut long)
+        assert long.wait is .Some(_)
+        // After many short waits without a word, it stops asking.
+        let tired = Memory { rounds: MOST_ROUNDS }
+        assert hears(mut s, mut tired, asks(7)).contains("stop waiting") && tired.wait is .None
+    }
+}
+
+test "mcp ask_for_review says what is missing" {
+    let r = asked_once(made_world())
+    assert r.contains("\"isError\":true") && r.contains("Explain the whole program first")
+    let closed = ready_world()
+    closed.closed = true
+    assert asked_once(move closed).contains("couldn't open its board")
+}
+
+priv fn asked_once(move w: World) -> str needs { std.test.Asserts } {
+    provide { Board.Made(move w) } {
+        let s = greeted() ?? { return "" }
+        let m = Memory {}
+        hears(mut s, mut m, asks(5))
+    }
+}
+
+test "mcp answer_feedback passes on the answer" {
+    let desk = std.sync.Shared.new_mutex<Desk>(Desk {})
+    defer std.sync.Shared.release_mutex(move desk)
+    provide { Board.Made(ready_world()), Board.Desk(desk) } {
+        let s = greeted()?
+        let m = Memory {}
+        assert hears(mut s, mut m, tool_call("answer_feedback", r#"{"id":"fb-1","status":"done","reply":"It takes the lowest price now."}"#)).contains("Saved.")
+        assert hears(mut s, mut m, tool_call("answer_feedback", r#"{"id":"fb-9","status":"done","reply":"x"}"#)).contains("no feedback with the id")
+        for bad in [r#"{"status":"done","reply":"x"}"#, r#"{"id":"fb-1","status":"fixed","reply":"x"}"#, r#"{"id":"fb-1","status":"done","reply":" "}"#] {
+            assert hears(mut s, mut m, tool_call("answer_feedback", bad)).contains("\"isError\":true")
+        }
+        assert std.sync.Shared.with_mutex(desk, { d => d.log.len() }) == 2
+        assert std.sync.Shared.with_mutex(desk, { d => d.log[0].clone() }) == "Claude Desktop/done/It takes the lowest price now."
+    }
+}

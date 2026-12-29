@@ -1,0 +1,255 @@
+/// Cuts Blood text into words, marks and quoted text, following the compiler's own rules, so that a
+/// bracket or a keyword inside quotes or a comment is never mistaken for code.
+namespace veinboard.scan.lex
+
+@derive(Copy, Eq)
+pub enum Kind {
+    /// A name, keyword or number.
+    Word
+    /// Quoted text of any form, with its prefix.
+    Text
+    /// One character in single quotes.
+    Char
+    /// A `///` line.
+    Doc
+    /// Punctuation.
+    Mark
+}
+
+@derive(Copy)
+pub struct Token {
+    pub kind: Kind
+    /// The character of a one-character `Mark`, and 0 for anything else.
+    pub mark: u8
+    /// Where it stands in the text, in bytes.
+    pub lo: u64
+    pub hi: u64
+    pub line: u64
+    /// Nothing but space stands before it on its line.
+    pub first: bool
+}
+
+/// A file's text and the tokens in it.
+pub struct Tokens {
+    /// The text without the invisible mark some editors put at the start of a file.
+    pub text: str
+    pub all: Vec<Token>
+    /// The line of a quotation mark that never closes. Reading stopped there.
+    pub open_quote: Option<u64>
+}
+
+/// Text that starts with a quotation mark and never ends.
+@derive(Copy)
+priv struct Unclosed {}
+
+/// How deep text may sit inside `${...}` inside text. The compiler allows 128.
+priv const MAX_DEPTH: u64 = 128
+
+pub fn tokens(source: str) -> Tokens {
+    let text = if source.starts_with("\u{FEFF}") { source[3..].clone() } else { source.clone() }
+    let all: Vec<Token> = []
+    let open_quote = read_into(text, mut all)
+    Tokens { text, all, open_quote }
+}
+
+/// Adds the tokens of `text`. Returns the line of a quotation mark that never closes.
+priv fn read_into(text: str, mut all: Vec<Token>) -> Option<u64> {
+    let b: [u8] = text
+    let at: u64 = if text.starts_with("#!") { line_end(b, 0) } else { 0 }
+    let line: u64 = 1
+    let first = true
+    while at < b.len() {
+        let c = b[at]
+        if c == '\n' {
+            line += 1
+            first = true
+            at += 1
+        } else if c <= ' ' {
+            at += 1
+        } else if is_at(b, at, "//") && !is_at(b, at, "///") {
+            at = line_end(b, at)
+        } else {
+            let (kind, hi) = try { piece(b, at, 0)? } catch {
+                Unclosed {} => return .Some(line)
+            }
+            all.push(Token { kind, mark: if kind == .Mark && hi == at + 1 { c } else { 0 }, lo: at, hi, line, first })
+            first = false
+            if kind == .Text {
+                for i in at..hi {
+                    if b[i] == '\n' { line += 1 }
+                }
+            }
+            at = hi
+        }
+    }
+    .None
+}
+
+/// What a quoted title says: escapes are undone, and `$name` stays as written.
+pub fn unquoted(quoted: str) -> str {
+    let raw = quoted.starts_with("r")
+    let from: u64 = 0
+    let to = quoted.len()
+    while from < to && (quoted.byte(from) == 'r' || quoted.byte(from) == '#') { from += 1 }
+    let hashes = if raw { from - 1 } else { 0 }
+    if to >= from + 2 + hashes {
+        from += 1
+        to -= 1 + hashes
+    }
+    if raw { return quoted[from..to].clone() }
+    if quoted.len() >= 6 && quoted.starts_with("\"\"\"") {
+        from += 2
+        to -= 2
+    }
+    let inner: view str = quoted[from..to].trim_view()
+    let out = std.bytes.Bytes.with_capacity(inner.len())
+    let i: u64 = 0
+    while i < inner.len() {
+        let c = inner.byte(i)
+        if i + 1 < inner.len() && c == '\\' {
+            i = escape(inner, i + 1, mut out)
+        } else {
+            out.push_byte(c)
+            i += if c == '$' && i + 1 < inner.len() && inner.byte(i + 1) == '$' { 2 } else { 1 }
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Adds what the escape after a backslash at `i - 1` stands for. Returns where it ends.
+priv fn escape(s: str, i: u64, mut out: std.bytes.Bytes) -> u64 {
+    match s.byte(i) {
+        'n' => out.push_byte('\n')
+        'r' => out.push_byte('\r')
+        't' => out.push_byte('\t')
+        '0' => out.push_byte(0)
+        'x' | 'u' => {
+            let braced = i + 1 < s.len() && s.byte(i + 1) == '{'
+            let at = if braced { i + 2 } else { i + 1 }
+            let value: u32 = 0
+            let digits: u64 = 0
+            while at < s.len() && digits < 6 && (braced || digits < 2) && std.num.digit_value(s.byte(at)) < 16 {
+                value = value * 16 + std.num.digit_value(s.byte(at)).to_u32()
+                digits += 1
+                at += 1
+            }
+            out.push_str(std.text.from_scalar(value))
+            return if braced && at < s.len() { at + 1 } else { at }
+        }
+        c => out.push_byte(c)
+    }
+    i + 1
+}
+
+/// The piece that starts at `lo`, which is not a space or a comment, and where it ends.
+priv fn piece(b: [u8], lo: u64, depth: u64) -> (Kind, u64) fails { Unclosed } {
+    let c = b[lo]
+    if c == '"' { return (.Text, text_end(b, lo, depth)?) }
+    if c == '\'' {
+        let hi = char_end(b, lo)
+        return (if hi > lo + 1 { .Char } else { .Mark }, hi)
+    }
+    if is_at(b, lo, "b\"") || is_at(b, lo, "c\"") { return (.Text, plain_end(b, lo + 1)?) }
+    if c == 'r' {
+        let quote = lo + 1
+        while quote < b.len() && b[quote] == '#' { quote += 1 }
+        if quote < b.len() && b[quote] == '"' { return (.Text, raw_end(b, quote, quote - lo - 1)?) }
+        // `r#test` is a name that would otherwise be a keyword.
+        if quote == lo + 2 && quote < b.len() && in_word(b[quote]) { return (.Word, word_end(b, quote)) }
+    }
+    if in_word(c) { return (.Word, word_end(b, lo)) }
+    if is_at(b, lo, "///") { return (.Doc, line_end(b, lo)) }
+    for pair in ["->", "=>", "==", "!=", "<=", ">="] {
+        if is_at(b, lo, pair) { return (.Mark, lo + 2) }
+    }
+    (.Mark, lo + 1)
+}
+
+/// The end of `"..."` or `"""..."""` that starts at `lo`.
+priv fn text_end(b: [u8], lo: u64, depth: u64) -> u64 fails { Unclosed } {
+    let quote = if is_at(b, lo, "\"\"\"") { "\"\"\"" } else { "\"" }
+    let i = lo + quote.len()
+    while i < b.len() {
+        if is_at(b, i, quote) { return i + quote.len() }
+        if b[i] == '\\' || is_at(b, i, "$$$$") {
+            i += 2
+        } else if is_at(b, i, "$${") {
+            i = hole_end(b, i + 2, depth + 1)?
+        } else {
+            i += 1
+        }
+    }
+    fail Unclosed {}
+}
+
+/// The end of a `${...}` whose inside starts at `from`. It can hold brackets and more quoted text.
+priv fn hole_end(b: [u8], from: u64, depth: u64) -> u64 fails { Unclosed } {
+    if depth > MAX_DEPTH { fail Unclosed {} }
+    let open: u64 = 0
+    let i = from
+    while i < b.len() {
+        let c = b[i]
+        if c == '}' && open == 0 { return i + 1 }
+        if c == '{' { open += 1 }
+        if c == '}' { open -= 1 }
+        let (_, hi) = piece(b, i, depth)?
+        i = hi
+    }
+    fail Unclosed {}
+}
+
+/// The end of quoted text without `${...}`, whose quotation mark is at `quote`.
+priv fn plain_end(b: [u8], quote: u64) -> u64 fails { Unclosed } {
+    let i = quote + 1
+    while i < b.len() {
+        if b[i] == '"' { return i + 1 }
+        i += if b[i] == '\\' { 2 } else { 1 }
+    }
+    fail Unclosed {}
+}
+
+/// The end of `r"..."`, or of `r#"..."#` with any number of `#`.
+priv fn raw_end(b: [u8], quote: u64, hashes: u64) -> u64 fails { Unclosed } {
+    let i = quote + 1
+    while i < b.len() {
+        if b[i] == '"' {
+            let k: u64 = 0
+            while k < hashes && i + 1 + k < b.len() && b[i + 1 + k] == '#' { k += 1 }
+            if k == hashes { return i + 1 + hashes }
+        }
+        i += 1
+    }
+    fail Unclosed {}
+}
+
+/// The end of a character in single quotes, or just past a quote that starts none.
+priv fn char_end(b: [u8], lo: u64) -> u64 {
+    let i = lo + 1
+    if i >= b.len() || b[i] == '\n' { return lo + 1 }
+    if b[i] == '\\' {
+        i += 2
+        while i < b.len() && b[i] != '\'' && b[i] != '\n' { i += 1 }
+    } else {
+        i += 1
+        while i < b.len() && b[i] >= 0x80 && b[i] < 0xC0 { i += 1 }
+    }
+    if i < b.len() && b[i] == '\'' { i + 1 } else { lo + 1 }
+}
+
+priv fn in_word(c: u8) -> bool { c == '_' || c >= 0x80 || std.text.is_ascii_alnum(c) }
+
+priv fn word_end(b: [u8], lo: u64) -> u64 {
+    let i = lo
+    while i < b.len() && in_word(b[i]) { i += 1 }
+    i
+}
+
+priv fn line_end(b: [u8], lo: u64) -> u64 { std.bytes.find_byte2(b, lo, b.len(), '\n', '\r') }
+
+priv fn is_at(b: [u8], at: u64, want: str) -> bool {
+    if b.len() - at < want.len() { return false }
+    for i in 0..want.len() {
+        if b[at + i] != want.byte(i) { return false }
+    }
+    true
+}

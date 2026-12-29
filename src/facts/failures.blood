@@ -1,0 +1,287 @@
+/// Where failures go: out of the function, or to the `catch` that handles them.
+namespace veinboard.facts
+
+/// One `pattern => what to do` of a `catch`.
+priv struct Arm {
+    /// Failures it names, such as "std.sys.IoError". Empty when it takes anything.
+    names: Vec<str>
+    /// Has an `if`, so it may decline.
+    picky: bool
+    /// Hands the failure on instead of dealing with it.
+    passes: bool
+    line: u64
+    /// "prints a message and gives back 1", or "gives back 2 without showing a message".
+    does: str
+}
+
+/// A stretch of code whose failures don't go straight out of the function.
+priv struct Guard {
+    from: u64
+    to: u64
+    arms: Vec<Arm>
+    /// `try` with no `catch`: the failure becomes a value.
+    keeps: bool
+}
+
+priv const PRINTS: str = "prints a message"
+
+priv fn guards_in(code: Code) -> Vec<Guard> {
+    let out: Vec<Guard> = []
+    for i in inside(code) {
+        if kind_of(code, i) != .Word || at(code, before(i)) == "." { continue }
+        if at(code, i) == "catch" && at(code, i + 1) == "{" {
+            let from = guarded_from(code, i)
+            out.push(Guard { from, to: i, arms: arms_in(code, i + 1), keeps: false })
+        } else if at(code, i) == "try" {
+            let block = at(code, i + 1) == "{"
+            let to = if block { mate(code, i + 1) } else { value_end(code, i + 1) }
+            if at(code, to + 1) != "catch" { out.push(Guard { from: i, to: to + 1, arms: [], keeps: true }) }
+        }
+    }
+    // Innermost first.
+    out.sort_by { a, b => (a.to - a.from).cmp(b.to - b.from) }
+    out
+}
+
+/// First token whose failures the `catch` at `i` handles: its `try`, or the start of the expression
+/// in front of it. Only `??` and `=` bind looser than `catch`.
+priv fn guarded_from(code: Code, i: u64) -> u64 {
+    let j = i - 1
+    if at(code, j) == "}" {
+        let word = block_word(code, mate(code, j))
+        if at(code, word) == "try" { return word }
+    }
+    while j > code.open {
+        if kind_of(code, j) == .Close || kind_of(code, j) == .Unquote { j = std.num.min(mate(code, j), j) }
+        let p = before(j)
+        let word = kind_of(code, p) == .Word && is_keyword(at(code, p)) && at(code, p) != "is" && at(code, before(p)) != "."
+        let edge = match at(code, p) { "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "," | ";" | "=>" | "??" => true, _ => false }
+        if word || edge || kind_of(code, p) == .Open || kind_of(code, p) == .Quote || starts_statement(code, j) { return j }
+        j = p
+    }
+    j
+}
+
+/// The arms between the braces at `open`.
+priv fn arms_in(code: Code, open: u64) -> Vec<Arm> {
+    let close = mate(code, open)
+    let out: Vec<Arm> = []
+    let i = open + 1
+    let from = i
+    while i < close {
+        if at(code, i) == "=>" {
+            let last = arm_end(code, i + 1, close)
+            out.push(read_arm(code, from, i, last))
+            i = last + 1
+            if at(code, i) == "," { i += 1 }
+            from = i
+            continue
+        }
+        i = if kind_of(code, i) == .Open { std.num.max(mate(code, i), i) + 1 } else { i + 1 }
+    }
+    out
+}
+
+/// Last token of the arm body that starts at `start`.
+priv fn arm_end(code: Code, start: u64, close: u64) -> u64 {
+    let last = start
+    let i = start
+    while i < close {
+        if i > start && (at(code, i) == "," || (is_first(code, i) && starts_statement(code, i))) { return last }
+        last = if kind_of(code, i) == .Open || kind_of(code, i) == .Quote { std.num.max(mate(code, i), i) } else { i }
+        i = last + 1
+    }
+    last
+}
+
+priv fn read_arm(code: Code, from: u64, arrow: u64, last: u64) -> Arm {
+    let names: Vec<str> = []
+    let binder = ""
+    let picky = false
+    let i = from
+    while i < arrow {
+        if at(code, i) == "if" {
+            picky = true
+            break
+        }
+        if kind_of(code, i) == .Word {
+            let path = path_from(code, i)
+            if is_upper(leaf_of(path)) { names.push(path.clone()) } else { binder = path.clone() }
+            i += 2 * path.split(".").len() - 1
+        } else {
+            i = if kind_of(code, i) == .Open { std.num.max(mate(code, i), i) + 1 } else { i + 1 }
+        }
+    }
+    let first = arrow + 1
+    let again = at(code, first) == "fail" && first + 1 == last && names.len() == 0 && at(code, last) == binder
+    let passes = (at(code, first) == "?" && first == last) || again
+    Arm { names, picky, passes, line: line_of(code, from), does: if passes { "passes it on" } else { arm_work(code, first, last) } }
+}
+
+/// What an arm does, as the words after "which".
+priv fn arm_work(code: Code, first: u64, last: u64) -> str {
+    let from = first
+    let to = last
+    if at(code, first) == "{" && mate(code, first) == last {
+        from = first + 1
+        to = last - 1
+    }
+    if from > to || (at(code, from) == "(" && from + 1 == to) { return "does nothing about it and shows no message" }
+    // Its statements, as first and last token.
+    let parts: Vec<(u64, u64)> = []
+    let i = from
+    while i <= to {
+        let end = std.num.min(statement_end(code, i), to)
+        parts.push((i, end))
+        i = end + 1
+        while i <= to && at(code, i) == ";" { i += 1 }
+    }
+    let does: Vec<str> = []
+    for n in 0..parts.len() {
+        let work = statement_work(code, parts[n].0, parts[n].1, n + 1 == parts.len())
+        if work.is_empty() { work = "runs more code (${lines_text(line_of(code, parts[n].0), line_of(code, parts[n].1))})" }
+        if !does.contains(work) { does.push(work) }
+    }
+    let out = joined(does, "and")
+    if !does.contains(PRINTS) {
+        // Only say there's no message when nothing called here could show one.
+        let shown = message_in(code, from, to)
+        if shown is .Some(prints) {
+            if prints { out.push(" and may show a message") }
+        } else {
+            out.push(" without showing a message")
+        }
+    }
+    out
+}
+
+/// `.Some(true)` when the code from `from` to `to` prints, `.Some(false)` when it calls something
+/// that might, `.None` when it can't.
+priv fn message_in(code: Code, from: u64, to: u64) -> Option<bool> {
+    let calls = false
+    for i in from..(to + 1) {
+        if kind_of(code, i) != .Open { continue }
+        if call_at(code, i) is .Some(c) {
+            if is_print(c.path) { return .Some(true) }
+            if !c.loose && outside(c.path, "", "") is .None && !is_upper(leaf_of(c.path)) && !harmless(leaf_of(c.path)) { calls = true }
+        }
+    }
+    if calls { .Some(false) } else { .None }
+}
+
+priv fn is_print(path: str) -> bool {
+    path.starts_with("std.sys.Stdio.write") || path == "std.sys.Stdio.eprintln" || path == "std.os.print" || path == "std.os.eprint" || path == "std.os.write_stderr"
+}
+
+/// Common library methods, none of which shows anything.
+priv fn harmless(leaf: str) -> bool {
+    match leaf {
+        "len" | "clone" | "is_empty" | "to_owned" | "trim" | "contains" | "push" | "to_str" | "to_u64" | "to_i64" | "to_f64" | "new" | "get" | "insert" | "starts_with" | "ends_with" | "to_u8" | "of_str" => true,
+        _ => false,
+    }
+}
+
+/// What one statement does, or "" when it can't be said shortly.
+priv fn statement_work(code: Code, from: u64, to: u64, last: bool) -> str {
+    match at(code, from) {
+        "fail" => return "raises ${shown(code, from + 1, to, 60)} instead",
+        "return" => return if from == to { "returns from the function" } else { "returns ${shown(code, from + 1, to, 60)} from the function" },
+        "continue" => return "goes on with the next round",
+        "break" => return "leaves the loop",
+        "let" | "if" | "match" | "for" | "while" | "loop" | "try" | "provide" | "defer" => return "",
+        _ => {},
+    }
+    let mark = value_end(code, from) + 1
+    if mark <= to {
+        match at(code, mark) { "=" | "+=" | "-=" | "*=" | "/=" | "%=" => return "sets ${shown(code, from, mark - 1, 40)} to something else", _ => {} }
+    }
+    if call_ending(code, if at(code, to) == "?" { before(to) } else { to }) is .Some(c) && c.from == from {
+        if outside(c.path, first_arg(code, c), "") is .Some(o) {
+            if is_print(c.path) { return PRINTS.clone() }
+            if o.kind != "uses" { return o.does.clone() }
+        }
+        if !last { return "calls ${c.path}" }
+    }
+    if last { "gives back ${shown(code, from, to, 60)}" } else { "" }
+}
+
+/// The first argument of a call as written.
+priv fn first_arg(code: Code, c: Call) -> str {
+    if at(code, c.open) != "(" { return "" }
+    let i = c.open + 1
+    let close = mate(code, c.open)
+    while at(code, i) == "mut" || at(code, i) == "move" { i += 1 }
+    let from = i
+    while i < close && at(code, i) != "," { i = if kind_of(code, i) == .Open || kind_of(code, i) == .Quote { std.num.max(mate(code, i), i) + 1 } else { i + 1 } }
+    if i > from { shown(code, from, i - 1, 60) } else { "" }
+}
+
+priv fn lines_text(a: u64, b: u64) -> str { if a == b { "line $a" } else { "lines $a to $b" } }
+
+/// "a", "a or b", "a, b or c".
+priv fn joined(items: Vec<str>, word: str) -> str {
+    let out = ""
+    for i in 0..items.len() {
+        if i > 0 { out.push(if i + 1 == items.len() { " $word " } else { ", " }) }
+        out.push(items[i])
+    }
+    out
+}
+
+/// Whether two names can mean the same failure: one written in full, the other shortened.
+priv fn same_name(a: str, b: str) -> bool { a == b || a.ends_with(".$b") || b.ends_with(".$a") }
+
+/// Whether `arm` takes the failure `name`. `.Some(true)` when it always does, `.Some(false)` when it
+/// may decline, because of an `if` or because it names one case of an enum.
+priv fn takes(arm: Arm, name: str) -> Option<bool> {
+    if arm.names.len() == 0 { return .Some(!arm.picky) }
+    for n in arm.names {
+        if same_name(n, name) { return .Some(!arm.picky) }
+        let parts = n.split(".")
+        if parts.len() > 1 {
+            let owner = parts[parts.len() - 2].clone()
+            if is_upper(owner) && owner == leaf_of(name) { return .Some(false) }
+            // `fail .BadInput` gives only the case.
+            if !name.contains(".") && parts[parts.len() - 1] == name { return .Some(!arm.picky) }
+        }
+    }
+    .None
+}
+
+/// Where a failure raised at token `i` can end up.
+priv struct Fate {
+    arms: Vec<Arm>
+    /// Can leave the function.
+    leaves: bool
+    /// Can become a value because of a `try` with no `catch`.
+    kept: bool
+}
+
+/// `name` is the failure, or "" when it isn't known, which lists every handler it could reach.
+priv fn fate_of(guards: Vec<Guard>, i: u64, name: str) -> Fate {
+    let arms: Vec<Arm> = []
+    for g in guards {
+        if i < g.from || i >= g.to { continue }
+        if g.keeps { return Fate { arms, leaves: false, kept: true } }
+        let done = false
+        let some = false
+        let passed = false
+        for a in g.arms {
+            let fits: Option<bool> = if name.is_empty() { .Some(false) } else { takes(a, name) }
+            if fits is .Some(sure) {
+                if a.passes { passed = true } else {
+                    some = true
+                    arms.push(a.clone())
+                }
+                if sure {
+                    done = true
+                    break
+                }
+            }
+        }
+        // The compiler makes sure a `catch` covers everything, so cases that may decline are
+        // covered together unless something is passed on.
+        if !passed && (done || some) { return Fate { arms, leaves: false, kept: false } }
+    }
+    Fate { arms, leaves: true, kept: false }
+}

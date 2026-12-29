@@ -1,0 +1,95 @@
+/// The chat format OpenAI started and most others copied: OpenRouter, Gemini's compatible address,
+/// Ollama, LM Studio, llama.cpp, vLLM.
+namespace veinboard.api
+
+@derive(std.Json)
+priv struct Message { role: str, content: str }
+
+@derive(std.Json)
+priv struct NamedSchema { name: str, strict: bool, @std.Json(raw) schema: str }
+
+@derive(std.Json)
+priv struct ResponseFormat {
+    @std.Json(rename: "type") kind: str
+    @std.Json(omit_empty) json_schema: Option<NamedSchema>
+}
+
+/// Holds no temperature or length limit, since newer models refuse them.
+@derive(std.Json)
+priv struct OpenAiBody {
+    model: str
+    messages: Vec<Message>
+    @std.Json(omit_empty) response_format: Option<ResponseFormat>
+}
+
+priv fn openai_headers(s: Server) -> Vec<str> {
+    let headers: Vec<str> = ["Content-Type: application/json"]
+    if !s.key.is_empty() { headers.push("Authorization: Bearer ${s.key}") }
+    headers
+}
+
+priv fn ask_openai(s: Server, q: veinboard.Ask, format: Format) -> Request {
+    let messages: Vec<Message> = []
+    if !q.system.is_empty() { messages.push(Message { role: "system", content: q.system.clone() }) }
+    messages.push(Message { role: "user", content: q.prompt.clone() })
+    let response_format: Option<ResponseFormat> = match format {
+        .Schema => .Some(ResponseFormat { kind: "json_schema", json_schema: .Some(NamedSchema { name: "reply", strict: true, schema: q.schema.clone() }) })
+        .Object => .Some(ResponseFormat { kind: "json_object", json_schema: .None })
+        .Plain => .None
+    }
+    let body = std.json.encode(OpenAiBody { model: s.model.clone(), messages, response_format })
+    Request { url: "${s.base}/chat/completions", headers: openai_headers(s), body, seconds: s.seconds }
+}
+
+/// The answer in a chat completion.
+priv fn read_openai(s: Server, root: std.json.DocNode) -> str fails { veinboard.AiError } {
+    let choices = root.get("choices") ?? fail unreadable(s)
+    let choice = choices.at(0) ?? fail empty(s)
+    let message = choice.get("message") ?? fail unreadable(s)
+    let why = text_of(choice, "finish_reason")
+    if !text_of(message, "refusal").is_empty() || why == "content_filter" { fail declined(s) }
+    if why == "length" { fail cut_off(s) }
+    let content = message.get("content") ?? fail empty(s)
+    let text = content.as_str() ?? joined_text(content)
+    if text.trim().is_empty() { fail empty(s) }
+    text
+}
+
+/// The text in a list of parts such as `{"type": "text", "text": "..."}`. Other parts, such as
+/// thinking, are left out.
+priv fn joined_text(parts: std.json.DocNode) -> str {
+    let out = ""
+    let it = parts.elems()
+    while it.next(parts) is .Some(part) {
+        if text_of(part, "type") == "text" { out.push(text_of(part, "text")) }
+    }
+    out
+}
+
+/// Asks which models there are.
+priv fn list_models(s: Server) -> Request {
+    Request { url: "${s.base}/models", headers: openai_headers(s), body: "", seconds: std.num.min(s.seconds, 30) }
+}
+
+/// The model to use when none was chosen: the only one there is.
+priv fn pick_model(s: Server, reply: Reply) -> str fails { veinboard.AiError } {
+    let choose = "Choose a model for ${s.name} in the AI settings, then try again."
+    if reply.status == 404 || reply.status == 405 { fail veinboard.AiError { message: choose } }
+    if reply.status < 200 || reply.status >= 300 { fail trouble(s, reply.status, reply.body) }
+    let doc = std.json.Doc.parse(reply.body) catch { std.json.Bad { .. } => fail unreadable(s) }
+    let data = doc.root().get("data") ?? fail unreadable(s)
+    let names: Vec<str> = []
+    let it = data.elems()
+    while it.next(data) is .Some(m) {
+        let id = text_of(m, "id")
+        // Models that turn text into numbers can't answer. LM Studio always lists one.
+        if !id.is_empty() && !std.text.ascii_lower_str(id).contains("embed") { names.push(id) }
+    }
+    if names.len() == 1 { return names[0].clone() }
+    if names.is_empty() {
+        fail veinboard.AiError { message: "${s.name} has no models yet. Add one there, then try again." }
+    }
+    let shown = std.text.join(names.slice(0, std.num.min(names.len(), 5)), ", ")
+    let more = if names.len() > 5 { " and ${names.len() - 5} more" } else { "" }
+    fail veinboard.AiError { message: "$choose It has $shown$more." }
+}

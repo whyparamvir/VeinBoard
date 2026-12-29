@@ -1,0 +1,267 @@
+/// Sets up a project so that Claude Code or Codex can use VeinBoard in it, and undoes that.
+///
+/// Only VeinBoard's own entry in a settings file is ever added, changed or removed. A file that can't
+/// be read for certain is left alone, with a sentence about what to do by hand.
+namespace veinboard.connect
+
+/// One coding agent, as the board offers it.
+@derive(std.Json, Eq)
+pub struct Tool {
+    pub id: str
+    pub label: str
+    /// True when it seems to be on this computer.
+    pub found: bool
+    /// True when this project is set up for it.
+    pub connected: bool
+    /// What to type in it.
+    pub say: str
+}
+
+pub const ALL: [str; 2] = ["claude", "codex"]
+
+/// How long one call may take in Codex, and how long VeinBoard uses of that, in seconds. Codex stops a
+/// call after 60 when nothing else is said.
+const CODEX_LIMIT: u64 = 1_800
+const CODEX_WAIT: u64 = 1_500
+
+const FIRST_LINE: str = "# VeinBoard. \"veinboard disconnect codex\" removes this part."
+const LAST_LINE: str = "# End of VeinBoard."
+
+/// "claude" as "Claude Code", or `.None` for a tool VeinBoard can't set up.
+pub fn label(tool: str) -> Option<str> {
+    match tool { "claude" => .Some("Claude Code"), "codex" => .Some("Codex"), _ => .None }
+}
+
+/// What the person types to start.
+priv fn say_for(tool: str) -> str { if tool == "codex" { "$$veinboard" } else { "/veinboard" } }
+
+/// The coding agents that seem to be on this computer.
+pub fn found() -> Vec<str> needs { std.sys.Fs, std.sys.Env } { [t.clone() for t in ALL if is_found(t)] }
+
+pub fn tools(root: str) -> Vec<Tool> needs { std.sys.Fs, std.sys.Env } {
+    [Tool { id: t.clone(), label: label(t) ?? "", found: is_found(t), connected: is_connected(root, t), say: say_for(t) } for t in ALL]
+}
+
+priv fn is_found(tool: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if veinboard.run.find(tool) is .Some(_) { return true }
+    // The desktop and editor versions leave no command behind, but they do leave their settings.
+    let .Some(home) = veinboard.ai.home_folder() else { return false }
+    std.sys.Fs.exists("$home/.$tool") ?? false
+}
+
+priv fn is_connected(root: str, tool: str) -> bool needs { std.sys.Fs } {
+    let base = base_of(root)
+    if tool == "codex" { return (text_of("$base/.codex/config.toml") ?? "").contains("[mcp_servers.veinboard]") }
+    let v = std.json.Value.parse(text_of("$base/.mcp.json") ?? "") ?? { return false }
+    if v.get_view("mcpServers") is .Some(servers) { servers.get_view("veinboard") is .Some(_) } else { false }
+}
+
+/// Sets `root` up for `tool`. `program` is this program's own file. Returns what to tell the person.
+pub fn connect(root: str, tool: str, program: str) -> str needs { std.sys.Fs, std.sys.Env } fails { veinboard.AiError } {
+    let name = label(tool) ?? fail veinboard.AiError { message: "VeinBoard can set up Claude Code and Codex. For another AI app, use the settings under “Choose your AI”." }
+    let base = base_of(root)
+    // The short name works on every computer that has VeinBoard, so the files can be shared.
+    let on_path = if veinboard.run.find("veinboard") is .Some(p) { same_file(p, program) } else { false }
+    let command = if on_path { "veinboard" } else { program.clone() }
+    // A board for a single file needs that file named. Otherwise it is the project the agent has open.
+    let only: Vec<str> = if base == root { [] } else { [root.clone()] }
+    if tool == "codex" {
+        change("$base/.codex/config.toml") { before => with_codex(before, command, only)? }?
+        save("$base/.agents/skills/veinboard/SKILL.md", skill(false))?
+        """
+        Codex can now use VeinBoard in this folder.
+          Added to .codex/config.toml, and new: .agents/skills/veinboard/SKILL.md
+          Next: start Codex in this folder and type $$veinboard. If it is already open, start it again first. Codex only reads these settings in a folder you have told it to trust.
+        """
+    } else {
+        change("$base/.mcp.json") { before => with_claude(before, command, only)? }?
+        save("$base/.claude/skills/veinboard/SKILL.md", skill(true))?
+        """
+        $name can now use VeinBoard in this folder.
+          Added to .mcp.json, and new: .claude/skills/veinboard/SKILL.md
+          Next: start Claude Code in this folder, allow the VeinBoard server when it asks, and type /veinboard. If it is already open, start it again first.
+        """
+    }
+}
+
+/// Removes what `connect` added. Returns what to tell the person.
+pub fn disconnect(root: str, tool: str) -> str needs { std.sys.Fs, std.sys.Env } fails { veinboard.AiError } {
+    let name = label(tool) ?? fail veinboard.AiError { message: "VeinBoard knows Claude Code and Codex. Remove it from another AI app in that app’s settings." }
+    let base = base_of(root)
+    let (settings, skills) = if tool == "codex" { ("$base/.codex/config.toml", "$base/.agents/skills/veinboard") } else { ("$base/.mcp.json", "$base/.claude/skills/veinboard") }
+    let had = is_connected(root, tool)
+    if had { change(settings) { before => if tool == "codex" { without_codex(before)? } else { without_claude(before)? } }? }
+    if (text_of("$skills/SKILL.md") ?? "").contains("name: veinboard") {
+        let _ = try std.sys.Fs.remove("$skills/SKILL.md")
+        // Only goes when nothing else is in it.
+        let _ = try std.sys.Fs.remove(skills)
+        had = true
+    }
+    if had { "$name no longer uses VeinBoard in this folder. Your charts and feedback are still in .veinboard." } else { "$name wasn’t set up for VeinBoard in this folder." }
+}
+
+/// The folder an agent is started in: the project, or the folder that holds a single file.
+priv fn base_of(root: str) -> str needs { std.sys.Fs } {
+    if (try std.sys.Fs.stat(root)) is .Ok(s) && s.kind is .File {
+        return std.path.parent_in(std.path.host_flavor(), root) ?? "."
+    }
+    root.clone()
+}
+
+priv fn same_file(a: str, b: str) -> bool { std.text.ascii_lower_str(a.replace("\\", "/")) == std.text.ascii_lower_str(b.replace("\\", "/")) }
+
+priv fn text_of(path: str) -> Option<str> needs { std.sys.Fs } { (try std.sys.Fs.read_text(path)).ok() }
+
+/// Replaces the text of a settings file by what `f` makes of it. A missing file is "", and "" removes it.
+priv fn change(path: str, f: |str| -> str fails E) needs { std.sys.Fs } fails { veinboard.AiError, E } {
+    let there = std.sys.Fs.exists(path) ?? false
+    let before = if !there { "" } else { text_of(path) ?? fail veinboard.AiError { message: "VeinBoard couldn’t read $path, so it was left alone." } }
+    let after = f(before)?
+    if after == before { return }
+    if after.trim().is_empty() { let _ = try std.sys.Fs.remove(path); return }
+    save(path, after)?
+}
+
+priv fn save(path: str, text: str) needs { std.sys.Fs } fails { veinboard.AiError } {
+    let folder = std.path.parent_in(std.path.host_flavor(), path) ?? "."
+    let done = try {
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(text))?
+    }
+    if done is .Err(_) { fail veinboard.AiError { message: "VeinBoard couldn’t write $path. Check that the folder can be written to." } }
+}
+
+// ---- Claude Code: .mcp.json ----
+
+priv fn with_claude(before: str, command: str, only: Vec<str>) -> str fails { veinboard.AiError } {
+    let args: Vec<str> = ["mcp"]
+    args.append_cloned(only)
+    let entry = "{\"command\": ${std.json.encode(command)}, \"args\": ${std.json.encode(args)}}"
+    let all = members(if before.trim().is_empty() { "{}" } else { before })?
+    let servers = members(lookup(all, "mcpServers") ?? "{}")?
+    pretty(put(all, "mcpServers", object(put(servers, "veinboard", entry))))?
+}
+
+priv fn without_claude(before: str) -> str fails { veinboard.AiError } {
+    let all = members(before)?
+    let left = [m.clone() for m in members(lookup(all, "mcpServers") ?? "{}")? if m.0 != "veinboard"]
+    let rest = if left.is_empty() { [m.clone() for m in all if m.0 != "mcpServers"] } else { put(all, "mcpServers", object(left)) }
+    if rest.is_empty() { "" } else { pretty(rest)? }
+}
+
+/// A JSON object as names and the text of their values, in the order written.
+priv fn members(text: str) -> Vec<(str, str)> fails { veinboard.AiError } {
+    let v = std.json.Value.parse(text) ?? fail not_json()
+    let out: Vec<(str, str)> = []
+    match v {
+        .Object { keys, values } => { for i in 0..keys.len() { out.push((keys[i].clone(), values[i].encode())) } },
+        _ => fail not_json(),
+    }
+    out
+}
+
+priv fn not_json() -> veinboard.AiError { veinboard.AiError { message: "VeinBoard couldn’t make sense of .mcp.json, so it was left alone. Correct that file, or add VeinBoard to it by hand as “Choose your AI” shows." } }
+
+priv fn lookup(all: Vec<(str, str)>, name: str) -> Option<str> {
+    for m in all { if m.0 == name { return .Some(m.1.clone()) } }
+    .None
+}
+
+priv fn put(all: Vec<(str, str)>, name: str, value: str) -> Vec<(str, str)> {
+    let out = all.clone()
+    for i in 0..out.len() { if out[i].0 == name { out[i].1 = value.clone(); return out } }
+    out.push((name.clone(), value.clone()))
+    out
+}
+
+priv fn object(all: Vec<(str, str)>) -> str { "{${std.text.join(["${std.json.encode(m.0)}:${m.1}" for m in all], ",")}}" }
+
+priv fn pretty(all: Vec<(str, str)>) -> str fails { veinboard.AiError } {
+    let v = std.json.Value.parse(object(all)) ?? fail not_json()
+    let out = std.bytes.Bytes.new()
+    std.json.encode_pretty_into(v, std.json.PrettyOptions {}, mut out)
+    out.push_byte('\n')
+    out.into_str_lossy()
+}
+
+// ---- Codex: .codex/config.toml ----
+
+/// VeinBoard's part goes at the end, where a new table is always allowed.
+priv fn with_codex(before: str, command: str, only: Vec<str>) -> str fails { veinboard.AiError } {
+    let rest = without_codex(before)?
+    for line in rest.lines() {
+        let bare = line.replace(" ", "")
+        if bare.starts_with("[mcp_servers.veinboard]") || bare.starts_with("mcp_servers=") || bare.starts_with("mcp_servers.veinboard") {
+            fail veinboard.AiError { message: "VeinBoard found an entry in .codex/config.toml that it didn’t write, so the file was left alone. Remove “mcp_servers” or “veinboard” there and try again." }
+        }
+    }
+    let args: Vec<str> = ["mcp", "--wait", "$CODEX_WAIT"]
+    args.append_cloned(only)
+    // Text in JSON quotes means the same in TOML.
+    let part = "$FIRST_LINE\n[mcp_servers.veinboard]\ncommand = ${std.json.encode(command)}\nargs = ${std.json.encode(args)}\n# You may take a while to look at the board.\ntool_timeout_sec = $CODEX_LIMIT\n$LAST_LINE\n"
+    if rest.trim().is_empty() { part } else { "${rest.trim_end()}\n\n$part" }
+}
+
+priv fn without_codex(before: str) -> str fails { veinboard.AiError } {
+    let out: Vec<str> = []
+    let inside = false
+    let cut = false
+    for line in before.lines() {
+        if line.trim() == FIRST_LINE { inside = true; cut = true } else if inside && line.trim() == LAST_LINE { inside = false } else if !inside { out.push(line.clone()) }
+    }
+    if inside { fail veinboard.AiError { message: "The VeinBoard part of .codex/config.toml has no end line any more, so the file was left alone. Remove that part by hand." } }
+    if !cut { return before.clone() }
+    let text = std.text.join(out, "\n").trim_end().clone()
+    if text.is_empty() { "" } else { "$text\n" }
+}
+
+// ---- The skill, which both know ----
+
+/// `asks` lists the tools it may use without asking each time, which only Claude Code reads.
+priv fn skill(asks: bool) -> str {
+    let allowed = if asks { "allowed-tools: mcp__veinboard__list_parts mcp__veinboard__get_part mcp__veinboard__submit_chart mcp__veinboard__get_feedback mcp__veinboard__ask_for_review mcp__veinboard__answer_feedback\n" } else { "" }
+    "---\nname: veinboard\ndescription: Shows what this Blood program does as flowcharts in plain language, waits while the person checks them in the browser, and makes the changes they send back. Use when they mention VeinBoard or want to see, check or review the program's logic.\n$allowed---\n\n${veinboard.mcp.HOW}"
+}
+
+test "connect Claude Code keeps everything else in its settings" {
+    let first = with_claude("", "C:\\apps\\veinboard.exe", [])?
+    assert first == "{\n  \"mcpServers\": {\n    \"veinboard\": {\n      \"command\": \"C:\\\\apps\\\\veinboard.exe\",\n      \"args\": [\n        \"mcp\"\n      ]\n    }\n  }\n}\n"
+    let mixed = "{\"other\": 1.50, \"mcpServers\": {\"db\": {\"command\": \"db\", \"env\": {\"A\": \"1\"}}}}"
+    let both = with_claude(mixed, "veinboard", [])?
+    assert both.contains("\"other\": 1.50") && both.contains("\"A\": \"1\"") && both.contains("\"veinboard\"")
+    assert with_claude(both, "veinboard", [])? == both
+    assert std.json.Value.parse(without_claude(both)?)? == std.json.Value.parse(mixed)?
+    assert without_claude(first)? == ""
+    assert (try with_claude("{ // mine\n}", "veinboard", [])) is .Err(_)
+    assert (try with_claude("[]", "veinboard", [])) is .Err(_)
+}
+
+test "connect Codex keeps everything else in its settings" {
+    let mine = "model = \"x\"\n\n[mcp_servers.db]\ncommand = \"db\"\n"
+    let both = with_codex(mine, "C:\\apps\\veinboard.exe", [])?
+    assert both.starts_with(mine) && both.contains("command = \"C:\\\\apps\\\\veinboard.exe\"\nargs = [\"mcp\",\"--wait\",\"1500\"]\n") && both.contains("tool_timeout_sec = 1800\n")
+    assert with_codex(both, "C:\\apps\\veinboard.exe", [])? == both
+    assert without_codex(both)? == mine
+    assert without_codex(with_codex("", "veinboard", [])?)? == ""
+    assert (try with_codex("[mcp_servers.veinboard]\ncommand = \"old\"\n", "veinboard", [])) is .Err(_)
+    assert (try with_codex("mcp_servers = { db = { command = \"db\" } }\n", "veinboard", [])) is .Err(_)
+    assert (try without_codex("$FIRST_LINE\n[mcp_servers.veinboard]\n")) is .Err(_)
+}
+
+test "connect and disconnect leave a project as it was" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        std.sys.Fs.make_dir_all("/p/.claude/skills/mine")?
+        std.sys.write_text("/p/.claude/skills/mine/SKILL.md", "x")?
+        for tool in ALL {
+            assert !is_connected("/p", tool)
+            let _ = connect("/p", tool, "/apps/veinboard")?
+            assert is_connected("/p", tool)
+            let _ = connect("/p", tool, "/apps/veinboard")?
+        }
+        let skill = std.sys.Fs.read_text("/p/.claude/skills/veinboard/SKILL.md")?
+        assert skill.starts_with("---\nname: veinboard\n") && skill.contains("mcp__veinboard__ask_for_review") && skill.contains("ask_for_review. It opens the board")
+        for tool in ALL { let _ = disconnect("/p", tool)?; assert !is_connected("/p", tool) }
+        assert !std.sys.Fs.exists("/p/.mcp.json")? && !std.sys.Fs.exists("/p/.codex/config.toml")?
+        assert !std.sys.Fs.exists("/p/.claude/skills/veinboard")? && std.sys.Fs.exists("/p/.claude/skills/mine/SKILL.md")?
+    }
+}

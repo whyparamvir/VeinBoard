@@ -1,0 +1,492 @@
+/// The samples as test data. These copies let the tests run without touching the disk.
+namespace veinboard.check
+
+/// Lines `from` to `to` of the sample program, as the scanner would give them.
+priv fn sample_func(name: str, from: u64, to: u64) -> veinboard.Func {
+    let lines = program_text().lines()
+    let source: Vec<str> = []
+    for i in from..to + 1 { source.push(lines[i - 1].clone()) }
+    let first = source[0]
+    let open = std.text.rfind(first, " {") ?? first.len()
+    let signature = first[..open].clone()
+    let at = signature.find("fn ") ?? 0
+    veinboard.Func { id: "top3.$name", name: name.clone(), file: "main.blood", line: from, end_line: to, doc: "", signature: signature[at..].clone(), source, is_test: false }
+}
+
+priv fn fact(id: str, kind: str, func: str, line: u64, text: str, must: bool) -> veinboard.Fact {
+    veinboard.Fact { id: id.clone(), kind: kind.clone(), func: func.clone(), line, text: text.clone(), must }
+}
+
+priv fn refs(name: str, lines: Vec<u64>) -> Vec<str> { ["top3.$name:$line" for line in lines] }
+
+/// The whole of samples/top3, with every line that does something and every fact, in the order the
+/// functions are reached.
+priv fn whole_part() -> veinboard.Part {
+    let covers: Vec<str> = []
+    covers.append_move(refs("main", [47, 48, 49, 50, 51, 53, 54, 55, 57, 58, 59]))
+    covers.append_move(refs("top3", [43]))
+    covers.append_move(refs("report", [35, 36, 37, 39]))
+    covers.append_move(refs("ranked", [23, 24, 25, 26, 27, 28, 31]))
+    covers.append_move(refs("totals", [8, 9, 10, 11, 12, 13, 14, 15, 16, 19]))
+    veinboard.Part {
+        id: "whole",
+        funcs: [sample_func("main", 46, 61), sample_func("top3", 42, 44), sample_func("report", 34, 40), sample_func("ranked", 22, 32), sample_func("totals", 7, 20)],
+        helpers: [],
+        covers,
+        facts: [
+            fact("f1", "uses", "top3.main", 47, "reads the setting SCORES", true),
+            fact("f2", "uses", "top3.main", 49, "reads a file with read_text", true),
+            fact("f3", "caught", "top3.main", 49, "read_text can fail with IoError or Malformed", true),
+            fact("f4", "caught", "top3.main", 50, "top3 can fail with Malformed, Overflow or NotFound", true),
+            fact("f5", "sends", "top3.main", 50, "writes to the screen with write_out", true),
+            fact("f6", "caught", "top3.main", 50, "write_out can fail with IoError", true),
+            fact("f7", "sends", "top3.main", 54, "writes to the screen with eprintln", true),
+            fact("f8", "stops", "top3.top3", 43, "totals can fail with Malformed, Overflow or NotFound", true),
+            fact("f9", "stops", "top3.totals", 12, "split_once can fail with NotFound", true),
+            fact("f10", "stops", "top3.totals", 13, "parse_i64 can fail with Malformed or Overflow", true),
+            fact("f11", "crash", "top3.totals", 16, "+ can overflow", false),
+            fact("f12", "crash", "top3.report", 37, "indexing can be out of range", false),
+        ],
+    }
+}
+
+/// samples/whole.chart.json, with the lines and facts it leaves to the detailed charts added.
+priv fn whole_chart() -> veinboard.Chart fails { std.json.Bad } {
+    let c = std.json.decode<veinboard.Chart>(whole_json())?
+    c.steps[1].notes.push(veinboard.Note { kind: "sends", text: "the error message", about: ["f7"] })
+    c.steps[2].covers.push("top3.totals:8-19")
+    for id in ["f8", "f9", "f10"] { c.steps[2].notes[0].about.push(id.clone()) }
+    c.steps[3].covers = refs("ranked", [23, 24, 25, 26, 27, 28, 31])
+    c.steps[4].covers = ["top3.report"]
+    c
+}
+
+priv fn totals_part() -> veinboard.Part {
+    veinboard.Part {
+        id: "top3.totals",
+        funcs: [sample_func("totals", 7, 20)],
+        helpers: [],
+        covers: refs("totals", [8, 9, 10, 11, 12, 13, 14, 15, 16, 19]),
+        facts: [
+            fact("f1", "stops", "top3.totals", 12, "split_once can fail with NotFound", true),
+            fact("f2", "stops", "top3.totals", 13, "parse_i64 can fail with Malformed or Overflow", true),
+            fact("f3", "crash", "top3.totals", 16, "+ can overflow", false),
+        ],
+    }
+}
+
+/// samples/totals.chart.json, exactly.
+priv fn totals_chart() -> veinboard.Chart fails { std.json.Bad } { std.json.decode<veinboard.Chart>(totals_json())? }
+
+/// samples/top3/main.blood
+priv fn program_text() -> str {
+    r#"/// Parsing `name,score` lines, summing in a `Map`, sorting, and handling typed failures.
+namespace top3
+
+pub struct Entry { name: str, total: i64 }
+
+/// Sum scores per name from `name,score` lines; blank lines are skipped.
+pub fn totals(text: str) -> Map<str, i64> fails { std.Malformed, std.Overflow, std.NotFound } {
+    let m = Map.new()
+    for line in text.lines() {
+        let l = line.trim()
+        if !l.is_empty() {
+            let kv = l.split_once(",")?
+            let score = std.num.parse_i64(kv.after.trim())?
+            let name = kv.before.trim()
+            let old = m.lookup(name) ?? 0
+            m.insert(name, old + score)
+        }
+    }
+    m
+}
+
+pub fn ranked(m: Map<str, i64>) -> Vec<Entry> {
+    let v: Vec<Entry> = []
+    m.for_each { name, total => v.push(Entry { name: name.clone(), total }) }
+    v.sort_by { a, b =>
+        match b.total.cmp(a.total) {
+            .Equal => a.name.cmp(b.name),
+            o => o,
+        }
+    }
+    v
+}
+
+pub fn report(v: Vec<Entry>, n: u64) -> str {
+    let out = ""
+    for i in 0..std.num.min(v.len(), n) {
+        out.push("${v[i].name} ${v[i].total}\n")
+    }
+    out
+}
+
+pub fn top3(text: str) -> str fails { std.Malformed, std.Overflow, std.NotFound } {
+    report(ranked(totals(text)?), 3)
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let path = std.sys.Env.var("SCORES") ?? "scores.csv"
+    try {
+        let text = std.sys.Fs.read_text(path)?
+        std.sys.Stdio.write_out(top3(text)?)?
+        0
+    } catch {
+        std.sys.IoError { path: p, .. } => {
+            std.sys.Stdio.eprintln("I/O error: $p")
+            1
+        },
+        std.Malformed { .. } => 2,
+        std.Overflow {} => 2,
+        std.NotFound {} => 2,
+    }
+}
+
+test "top3 sums and sorts" {
+    assert top3("ann,5\nbob,3\nann,4\ncy,10\ndee,1\n")? == "cy 10\nann 9\nbob 3\n"
+}
+
+test "bad line is malformed" {
+    assert (try {
+        let _ = top3("ann,x\n")?
+        false
+    } catch {
+        std.Malformed { .. } => true,
+        std.Overflow {} => false,
+        std.NotFound {} => false,
+    })
+}
+
+test "main reads scores from env path" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("SCORES", "/scores.csv")
+        std.sys.write_text("/scores.csv", "ann,5\nbob,9\n")?
+        assert main() == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "bob 9\nann 5\n"
+    }
+}"#
+}
+
+/// samples/whole.chart.json
+priv fn whole_json() -> str {
+    r#"{
+ "title": "Find the top three scorers",
+ "gist": "Reads a list of names and scores, adds up each person’s scores, and shows the three highest totals.",
+ "steps": [
+  {
+   "id": "s1",
+   "title": "Find out which file to read",
+   "detail": "Uses “scores.csv” unless told otherwise",
+   "kind": "step",
+   "inside": "",
+   "label": "",
+   "covers": [
+    "top3.main:47"
+   ],
+   "notes": [
+    {
+     "kind": "uses",
+     "text": "the SCORES setting",
+     "about": [
+      "f1"
+     ]
+    }
+   ],
+   "explain": [
+    "If the SCORES setting names a file, that file is used.",
+    "If it isn’t set, the program looks for “scores.csv”."
+   ],
+   "opens": ""
+  },
+  {
+   "id": "s2",
+   "title": "Read the file",
+   "detail": "Expects one “name, score” per line",
+   "kind": "step",
+   "inside": "",
+   "label": "",
+   "covers": [
+    "top3.main:48",
+    "top3.main:49",
+    "top3.main:53",
+    "top3.main:54",
+    "top3.main:55"
+   ],
+   "notes": [
+    {
+     "kind": "uses",
+     "text": "the scores file",
+     "about": [
+      "f2"
+     ]
+    },
+    {
+     "kind": "stops",
+     "text": "can’t be read: shows an error and stops",
+     "about": [
+      "f3"
+     ]
+    }
+   ],
+   "explain": [
+    "The whole file is read in one go.",
+    "If it is missing or can’t be opened, an error message with the file’s name is shown and the program stops.",
+    "If it isn’t valid text, the program stops without saying why."
+   ],
+   "opens": ""
+  },
+  {
+   "id": "s3",
+   "title": "Add up each person’s scores",
+   "detail": "Someone listed twice gets one combined total",
+   "kind": "step",
+   "inside": "",
+   "label": "",
+   "covers": [
+    "top3.top3:43",
+    "top3.main:57",
+    "top3.main:58",
+    "top3.main:59"
+   ],
+   "notes": [
+    {
+     "kind": "stops",
+     "text": "one bad line: stops, with no message",
+     "about": [
+      "f4"
+     ]
+    }
+   ],
+   "explain": [
+    "Every line is read and added to that person’s total.",
+    "One bad line stops the whole program. Nobody’s scores are shown.",
+    "No message appears, so you can’t tell which line was bad."
+   ],
+   "opens": "top3.totals"
+  },
+  {
+   "id": "s4",
+   "title": "Rank everyone",
+   "detail": "Highest total first, ties in alphabetical order",
+   "kind": "step",
+   "inside": "",
+   "label": "",
+   "covers": [
+    "top3.ranked:23"
+   ],
+   "notes": [],
+   "explain": [
+    "People are sorted from the highest total to the lowest.",
+    "If two people have the same total, their names are put in alphabetical order."
+   ],
+   "opens": "top3.ranked"
+  },
+  {
+   "id": "s5",
+   "title": "Keep the top three",
+   "detail": "Fewer than three people is fine",
+   "kind": "step",
+   "inside": "",
+   "label": "",
+   "covers": [
+    "top3.report:35"
+   ],
+   "notes": [],
+   "explain": [
+    "The first three are written out as a name and a total, one per line."
+   ],
+   "opens": "top3.report"
+  },
+  {
+   "id": "s6",
+   "title": "Show the result",
+   "detail": "One person per line",
+   "kind": "end",
+   "inside": "",
+   "label": "",
+   "covers": [
+    "top3.main:50",
+    "top3.main:51"
+   ],
+   "notes": [
+    {
+     "kind": "sends",
+     "text": "the screen",
+     "about": [
+      "f5"
+     ]
+    },
+    {
+     "kind": "stops",
+     "text": "can’t be shown: shows an error and stops",
+     "about": [
+      "f6"
+     ]
+    }
+   ],
+   "explain": [
+    "The finished list is shown on the screen, and the program ends normally."
+   ],
+   "opens": ""
+  }
+ ]
+}"#
+}
+
+/// samples/totals.chart.json
+priv fn totals_json() -> str {
+    r#"{
+ "title": "Add up each person’s scores",
+ "gist": "Goes through the file one line at a time and keeps a running total for each person.",
+ "steps": [
+  {
+   "id": "s1",
+   "title": "Start with no totals",
+   "detail": "",
+   "kind": "step",
+   "inside": "",
+   "label": "",
+   "covers": [
+    "top3.totals:8"
+   ],
+   "notes": [],
+   "explain": [
+    "Nobody has a total until their name first appears."
+   ],
+   "opens": ""
+  },
+  {
+   "id": "s2",
+   "title": "Take the next line",
+   "detail": "Repeats until the file runs out",
+   "kind": "repeat",
+   "inside": "",
+   "label": "",
+   "covers": [
+    "top3.totals:9"
+   ],
+   "notes": [],
+   "explain": [
+    "Lines are taken in the order they appear."
+   ],
+   "opens": ""
+  },
+  {
+   "id": "s3",
+   "title": "Is the line blank?",
+   "detail": "",
+   "kind": "question",
+   "inside": "s2",
+   "label": "",
+   "covers": [
+    "top3.totals:10",
+    "top3.totals:11"
+   ],
+   "notes": [
+    {
+     "kind": "answer",
+     "text": "yes: skip it",
+     "about": []
+    }
+   ],
+   "explain": [
+    "Blank lines are ignored. A line with only spaces counts as blank."
+   ],
+   "opens": ""
+  },
+  {
+   "id": "s4",
+   "title": "Split it into a name and a score",
+   "detail": "At the first comma",
+   "kind": "step",
+   "inside": "s2",
+   "label": "no",
+   "covers": [
+    "top3.totals:12",
+    "top3.totals:14"
+   ],
+   "notes": [
+    {
+     "kind": "stops",
+     "text": "no comma: the whole program stops",
+     "about": [
+      "f1"
+     ]
+    }
+   ],
+   "explain": [
+    "Everything before the first comma is the name. Everything after it is the score.",
+    "Spaces around each are ignored."
+   ],
+   "opens": ""
+  },
+  {
+   "id": "s5",
+   "title": "Read the score as a whole number",
+   "detail": "Negative scores are allowed",
+   "kind": "step",
+   "inside": "s2",
+   "label": "",
+   "covers": [
+    "top3.totals:13"
+   ],
+   "notes": [
+    {
+     "kind": "stops",
+     "text": "not a whole number: the whole program stops",
+     "about": [
+      "f2"
+     ]
+    }
+   ],
+   "explain": [
+    "“12” and “-3” work. “12.5” and “twelve” don’t.",
+    "A number too big to store also stops the program."
+   ],
+   "opens": ""
+  },
+  {
+   "id": "s6",
+   "title": "Add it to that person’s total",
+   "detail": "New names start from zero",
+   "kind": "step",
+   "inside": "s2",
+   "label": "",
+   "covers": [
+    "top3.totals:15",
+    "top3.totals:16"
+   ],
+   "notes": [
+    {
+     "kind": "crashes",
+     "text": "total gets too big: crashes",
+     "about": [
+      "f3"
+     ]
+    }
+   ],
+   "explain": [
+    "Names must match exactly, so “Ann” and “ann” are two different people.",
+    "If a total grows too big to store, the program crashes."
+   ],
+   "opens": ""
+  },
+  {
+   "id": "s7",
+   "title": "Hand over everyone’s totals",
+   "detail": "",
+   "kind": "end",
+   "inside": "",
+   "label": "no lines left",
+   "covers": [
+    "top3.totals:19"
+   ],
+   "notes": [],
+   "explain": [
+    "The totals go on to be ranked."
+   ],
+   "opens": ""
+  }
+ ]
+}"#
+}
