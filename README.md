@@ -7,9 +7,9 @@
 VeinBoard turns a program written in [Blood](https://github.com/anomalyco/blood), the programming language, into
 flowcharts anyone can read. Check the logic step by step, say what should change, and your coding agent changes it.
 
-[![VeinBoard in 30 seconds](docs/images/demo.gif)](docs/demo.mp4)
+[![VeinBoard in 30 seconds](docs/images/demo.gif)](https://github.com/whyparamvir/VeinBoard/releases/latest/download/veinboard-demo.mp4)
 
-[Watch it with sound](docs/demo.mp4) ·
+[Get the video with sound](https://github.com/whyparamvir/VeinBoard/releases/latest/download/veinboard-demo.mp4) ·
 [Download for Windows](https://github.com/whyparamvir/VeinBoard/releases/latest/download/veinboard.exe) ·
 [Guide](docs/GUIDE.md)
 
